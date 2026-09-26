@@ -1,0 +1,26 @@
+# Streamlit's own theme. The custom CSS in ui/theme.py handles everything
+# Streamlit does not expose; this block handles the parts it does, so the
+# widgets Streamlit draws itself (sliders, inputs, dataframes) match.
+#
+# Keep these in sync with the tokens at the top of ui/theme.py.
+
+[theme]
+base = "dark"
+primaryColor = "#5AB0E0"
+backgroundColor = "#0D141C"
+secondaryBackgroundColor = "#141E29"
+textColor = "#E4EDF5"
+font = "sans serif"
+
+[server]
+# The workbench is on-premise. Do not phone home, do not collect usage stats.
+headless = true
+enableCORS = false
+enableXsrfProtection = true
+fileWatcherType = "auto"
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"

@@ -1,0 +1,961 @@
+"""
+app.py — the Sovereign AI Workbench interface.
+
+Still deliberately thin. Every decision about what the assistant may do lives
+in agent.py; every decision about how the interface looks lives in ui/theme.py.
+This file wires the two together plus accounts/chatstore/globalfetch. If you
+are about to write `if tool == ...` here, it belongs in agent.py; if you are
+about to write a hex colour here, it belongs in ui/theme.py.
+
+The app is now multi-user and multi-conversation, which changes the shape of
+session state from the single-chat prototype this grew out of:
+
+  * Login lives in st.session_state["user"] - a dict from core.accounts, not
+    a token. There is no separate frontend/backend boundary here to hand a
+    token across, so a JWT would be solving a problem this architecture does
+    not have.
+  * Each chat is a row in core.chatstore, and each open chat gets its own
+    agent.Agent, cached in SS.agents[chat_id]. Message history renders FROM
+    chatstore, not from a session list - that is what makes "Recent Chats"
+    in the sidebar actually work across a rerun.
+  * Global Knowledge Mode does not use agent.Agent's tool loop at all - see
+    core/globalfetch.py's docstring for why fetching a public URL cannot
+    safely happen inside this (air-gapped) process, and why a fixed
+    fetch-then-answer pipeline is more reliable than teaching a small local
+    model to call a new tool correctly.
+
+Two Streamlit facts that still shape everything below:
+
+  1. The whole script reruns on every interaction. Anything that must
+     survive a rerun lives in st.session_state.
+  2. The approval gate is a real stop, not a modal. While an Agent's
+     .pending is set, the question box is replaced by Approve/Reject.
+     Nothing the model asked for has run at that point.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import date
+from pathlib import Path
+
+import streamlit as st
+
+import config
+
+st.set_page_config(page_title=config.APP_NAME, page_icon="\u2b22",
+                   layout="wide", initial_sidebar_state="expanded")
+
+# The air-gap guard patches this process's socket layer, so it has to be
+# installed before any other import opens one.
+from core import netguard                                        # noqa: E402
+netguard.install()
+
+from core import (accounts, answercache, audit, chatstore, citecheck,  # noqa: E402
+                  conflicts, globalfetch, kb, llm, outputs, plantwatch,
+                  preview, sandbox)
+from ui import theme                                             # noqa: E402
+import agent as agent_mod                                        # noqa: E402
+
+theme.install()
+
+# ---------------------------------------------------------------------------
+# One-time-per-process setup. CREATE TABLE IF NOT EXISTS underneath, so this
+# is cheap and safe to run on every rerun rather than trying to gate it.
+# ---------------------------------------------------------------------------
+_admin_password = os.environ.get("ADMIN_PASSWORD")
+accounts.init(bootstrap_admin=(
+    {"username": "admin", "password": _admin_password,
+     "full_name": "Administrator"} if _admin_password else None))
+chatstore.init()
+
+SS = st.session_state
+SS.setdefault("user", None)
+SS.setdefault("auth_screen", "login")        # login | register
+SS.setdefault("auth_error", "")
+SS.setdefault("auth_notice", "")
+
+
+# ---------------------------------------------------------------------------
+# Auth gate — nothing below this runs for a signed-out visitor.
+# ---------------------------------------------------------------------------
+def _render_login() -> None:
+    theme.auth_shell_open(config.APP_NAME, config.ORG, "Sign In",
+                          "Enter your credentials to access the workbench.")
+    if SS.auth_error:
+        st.error(SS.auth_error)
+    if SS.auth_notice:
+        st.success(SS.auth_notice)
+    username = st.text_input("Username", key="li_user")
+    password = st.text_input("Password", type="password", key="li_pass")
+    if st.button("Sign in", type="primary", use_container_width=True):
+        SS.auth_error = ""
+        SS.auth_notice = ""     # a fresh attempt retires the old "Registered" banner
+        res = accounts.authenticate(username.strip(), password)
+        if res["ok"]:
+            SS.user = res["user"]
+            st.rerun()
+        else:
+            SS.auth_error = res["error"]
+            st.rerun()
+    st.caption("Don't have an account?")
+    if st.button("Register here", use_container_width=True):
+        SS.auth_screen = "register"
+        SS.auth_error = ""
+        st.rerun()
+    if not _admin_password:
+        st.caption("No administrator account exists yet — set ADMIN_PASSWORD "
+                   "and restart the app before anyone can sign in.")
+    theme.auth_shell_close()
+
+
+def _render_register() -> None:
+    theme.auth_shell_open(config.APP_NAME, config.ORG, "Register",
+                          "Create an account. An administrator must approve "
+                          "it before you can sign in.")
+    if SS.auth_error:
+        st.error(SS.auth_error)
+    full_name = st.text_input("Full name", key="rg_name")
+    username = st.text_input("Username", key="rg_user")
+    mobile = st.text_input("Mobile (optional)", key="rg_mobile")
+    company = st.text_input("Company", value=config.ORG, key="rg_company")
+    password = st.text_input("Password", type="password", key="rg_pass")
+    confirm = st.text_input("Confirm password", type="password", key="rg_conf")
+    if st.button("Create account", type="primary", use_container_width=True):
+        if password != confirm:
+            SS.auth_error = "Passwords do not match."
+        else:
+            try:
+                accounts.register(username=username.strip(), password=password,
+                                  full_name=full_name.strip() or username,
+                                  mobile=mobile.strip(), company=company.strip())
+                audit.log("user.registered", {"username": username},
+                         actor="system")
+                SS.auth_screen = "login"
+                SS.auth_error = ""
+                SS.auth_notice = ("Registered. An administrator must "
+                                  "approve your account before you can "
+                                  "sign in.")
+            except ValueError as exc:
+                SS.auth_error = str(exc)
+        st.rerun()
+    if st.button("\u2190 Back to sign in", use_container_width=True):
+        SS.auth_screen = "login"
+        SS.auth_error = ""
+        st.rerun()
+    theme.auth_shell_close()
+
+
+if SS.user is None:
+    (_render_login if SS.auth_screen == "login" else _render_register)()
+    st.stop()
+
+USER = SS.user
+# Re-check live status every run - a disabled account should lose access on
+# its very next interaction, not only after a page reload.
+_fresh = accounts.get_user(USER["username"])
+if _fresh is None or _fresh["status"] != "approved":
+    SS.user = None
+    st.warning("Your session has ended (the account is no longer approved). "
+              "Please sign in again.")
+    st.rerun()
+USER = _fresh
+SS.user = USER
+
+
+# ---------------------------------------------------------------------------
+# Session state (post-login)
+# ---------------------------------------------------------------------------
+SS.setdefault("page", "chat")
+SS.setdefault("agents", {})              # chat_id -> agent.Agent
+SS.setdefault("active_chat", None)
+SS.setdefault("default_mode", "private")
+SS.setdefault("trace", [])
+SS.setdefault("focus", None)
+SS.setdefault("watch", None)
+SS.setdefault("queued", None)
+
+
+def _status() -> dict:
+    try:
+        health = llm.health()
+    except Exception as exc:                                     # noqa: BLE001
+        health = {"reachable": False, "error": str(exc)}
+    try:
+        kbi = kb.info()
+    except Exception:                                            # noqa: BLE001
+        kbi = {}
+    try:
+        chain = audit.verify()
+    except Exception:                                            # noqa: BLE001
+        chain = {"ok": False, "records": 0, "message": "unavailable"}
+    return {"llm": health, "kb": kbi, "chain": chain,
+            "net": netguard.status(), "cache": answercache.stats()}
+
+
+S = _status()
+
+
+def _ensure_active_chat() -> dict:
+    if SS.active_chat:
+        chat = chatstore.get_chat(SS.active_chat)
+        if chat and chat["username"] == USER["username"]:
+            return chat
+    chat = chatstore.create_chat(USER["username"], mode=SS.default_mode)
+    SS.active_chat = chat["id"]
+    return chat
+
+
+def _get_or_restore_agent(chat_id: str) -> agent_mod.Agent:
+    ag = SS.agents.get(chat_id)
+    if ag is not None:
+        return ag
+    ag = agent_mod.Agent()
+    for m in chatstore.list_messages(chat_id):
+        if m["role"] in ("user", "assistant"):
+            ag.messages.append({"role": m["role"], "content": m["content"]})
+            if m["role"] == "user":
+                ag.last_question = m["content"]
+    SS.agents[chat_id] = ag
+    return ag
+
+
+# ---------------------------------------------------------------------------
+# Sidebar
+# ---------------------------------------------------------------------------
+with st.sidebar:
+    theme.raw(
+        '<div style="display:flex;align-items:center;gap:.55rem;'
+        'margin-bottom:.9rem">'
+        f'<div class="wb-authmark" style="width:30px;height:30px;'
+        f'font-size:.85rem">{theme._esc(config.APP_NAME[:1])}</div>'
+        f'<div><div style="font-weight:700;font-size:.86rem">'
+        f'{theme._esc(config.APP_NAME)}</div>'
+        f'<div style="font-size:.66rem;color:var(--faint)">'
+        f'{theme._esc(config.PROBLEM_ID)}</div></div></div>')
+
+    if st.button("+ New Chat", type="primary", use_container_width=True):
+        chat = chatstore.create_chat(USER["username"], mode=SS.default_mode)
+        SS.active_chat = chat["id"]
+        SS.trace, SS.focus = [], None
+        SS.page = "chat"
+        st.rerun()
+
+    theme.nav_section("Knowledge Mode")
+    m1, m2 = st.columns(2)
+    if m1.button(("\u25cf " if SS.default_mode == "private" else "") + "Private",
+                use_container_width=True,
+                type="primary" if SS.default_mode == "private" else "secondary"):
+        SS.default_mode = "private"
+        st.rerun()
+    if m2.button(("\u25cf " if SS.default_mode == "global" else "") + "Global",
+                use_container_width=True,
+                type="primary" if SS.default_mode == "global" else "secondary"):
+        SS.default_mode = "global"
+        st.rerun()
+    st.caption("Company knowledge · on-premise documents only" if
+              SS.default_mode == "private" else
+              "Public knowledge · explicitly provided sources only")
+
+    theme.nav_section("Recent Chats")
+    chats = chatstore.list_chats(USER["username"], limit=12)
+    if not chats:
+        st.caption("No chats yet.")
+    for c in chats:
+        icon = "\U0001F512" if c["mode"] == "private" else "\U0001F310"
+        label = f"{icon} {c['title'][:26]}"
+        active = c["id"] == SS.active_chat
+        if st.button(label, key=f"chat_{c['id']}", use_container_width=True,
+                    type="primary" if active else "secondary"):
+            SS.active_chat = c["id"]
+            SS.trace, SS.focus = [], None
+            SS.page = "chat"
+            st.rerun()
+
+    theme.nav_section("Workspace")
+    for key, label in (("chat", "Chat"), ("watch", "Watch"),
+                       ("corpus", "Corpus"), ("security", "Security")):
+        if st.button(label, key=f"nav_{key}", use_container_width=True,
+                    type="primary" if SS.page == key else "secondary"):
+            SS.page = key
+            st.rerun()
+
+    if USER["role"] == "admin":
+        theme.nav_section("Administration")
+        if st.button("Admin Panel", key="nav_admin", use_container_width=True,
+                    type="primary" if SS.page == "admin" else "secondary"):
+            SS.page = "admin"
+            st.rerun()
+
+    theme.nav_section("Session")
+    st.caption(f"{USER['full_name']}  ·  {USER['role']}  ·  "
+              f"{USER['company']}")
+    if st.button("Sign out", use_container_width=True):
+        SS.user = None
+        SS.active_chat = None
+        SS.agents = {}
+        st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Masthead (every page)
+# ---------------------------------------------------------------------------
+_pills = [
+    theme.pill("Air-gap enforced" if config.ENFORCE_AIRGAP else "Air-gap off",
+               "normal" if config.ENFORCE_AIRGAP else "alarm"),
+    theme.pill("Approval gate on" if config.REQUIRE_APPROVAL
+               else "Approval gate off",
+               "normal" if config.REQUIRE_APPROVAL else "alarm"),
+    theme.pill(config.CHAT_MODEL,
+               "normal" if S["llm"].get("reachable") else "alarm"),
+]
+theme.masthead(config.APP_NAME, config.PROBLEM_ID,
+               f"{config.ORG} \u2014 {config.APP_SUBTITLE}", _pills)
+
+if not S["llm"].get("reachable"):
+    st.error(f"The local model server is not answering on "
+             f"{config.OLLAMA_HOST}. Start it with `ollama serve`, then "
+             f"reload. {S['llm'].get('error', '')}")
+
+
+# ---------------------------------------------------------------------------
+# PAGE: Chat
+# ---------------------------------------------------------------------------
+def _verify_and_store_private(chat_id: str, question: str,
+                              ag: agent_mod.Agent, events: list[dict]) -> None:
+    answer_event = next((e for e in events if e["type"] == "answer"), None)
+    pending_event = next((e for e in events
+                          if e["type"] == "approval_required"), None)
+    SS.trace = events
+
+    if answer_event:
+        report = citecheck.verify(answer_event["text"], ag.last_citations)
+        text = citecheck.annotate(answer_event["text"], report)
+        chatstore.add_message(chat_id, "assistant", text,
+                              {"model": answer_event.get("model"),
+                               "elapsed_s": answer_event.get("elapsed_s"),
+                               "citations": list(ag.last_citations),
+                               "verification": report})
+        audit.log("answer.citations_verified",
+                 {"chat_id": chat_id, "ok": report["ok"],
+                  "counts": report["counts"]}, actor=USER["username"])
+        answercache.put(question, text, citations=list(ag.last_citations),
+                        verification=report,
+                        model=answer_event.get("model", ""),
+                        elapsed_s=answer_event.get("elapsed_s", 0.0))
+    elif pending_event:
+        pass   # nothing to persist yet - the approval card renders live state
+    else:
+        error_event = next((e for e in events
+                            if e["type"] in ("error", "tool_error")), None)
+        msg = (error_event.get("text") or str(error_event.get("result")))\
+            if error_event else "No response was produced."
+        chatstore.add_message(chat_id, "assistant", f"\u26a0 {msg}",
+                              {"error": True})
+
+
+def _trace_steps() -> list[dict]:
+    steps = []
+    for ev in SS.trace:
+        t = ev.get("type")
+        if t == "tool_result":
+            res = ev.get("result") or {}
+            body = ""
+            if isinstance(res, dict) and "results" in res:
+                body = f"Returned {res.get('count')} passage(s) from the corpus."
+            elif isinstance(res, dict) and res.get("filename"):
+                body = f"Wrote {res['filename']} ({res.get('size_kb', '?')} KB)."
+            elif isinstance(res, dict) and "result" in res:
+                body = f"Computed: {theme._esc(str(res.get('result'))[:120])}"
+            steps.append({"title": ev["name"].replace("_", " "),
+                         "state": "err" if isinstance(res, dict) and
+                                  res.get("error") else "ok", "body": body,
+                         "code": json.dumps(ev.get("arguments") or {},
+                                            default=str)[:220],
+                         "ms": "approved" if ev.get("was_approved") else ""})
+        elif t == "approval_required":
+            steps.append({"title": f"{ev['name'].replace('_', ' ')} \u2014 "
+                                   f"waiting for a human", "state": "wait",
+                         "body": "Nothing has run. The gate is holding."})
+        elif t == "tool_error":
+            steps.append({"title": ev["name"], "state": "err",
+                         "body": theme._esc(str(
+                             (ev.get("result") or {}).get("error", "")))})
+        elif t == "answer":
+            steps.append({"title": "Answer composed", "state": "ok",
+                         "ms": f"{ev.get('elapsed_s', 0)}s"})
+    return steps
+
+
+def page_chat() -> None:
+    chat = _ensure_active_chat()
+    mode = chat["mode"]
+    col_a, col_b = st.columns([1.35, 1], gap="medium")
+
+    with col_a:
+        theme.raw(theme.pill(
+            "Private \u2014 company knowledge only" if mode == "private"
+            else "Global \u2014 explicit public sources only",
+            "normal" if mode == "private" else "info", dot=False))
+
+        for m in chatstore.list_messages(chat["id"]):
+            if m["role"] not in ("user", "assistant"):
+                continue
+            # Explicit avatars, not Streamlit's default. The defaults render
+            # through a Google-hosted "Material Symbols" icon font (literally
+            # named "face" / "smart_toy") - if that font can't load, the
+            # browser prints the raw name as text instead of an icon, which
+            # is the bug this sidesteps. A real single-codepoint emoji needs
+            # no font fetch and is validated by Streamlit as an avatar; note
+            # a plain dingbat like "⬢" is NOT accepted here - Streamlit's
+            # avatar check only recognises genuine emoji and otherwise tries
+            # to open the string as an image file path, which crashes.
+            avatar = "\U0001F464" if m["role"] == "user" else "\U0001F6E2\uFE0F"
+            with st.chat_message(m["role"], avatar=avatar):
+                st.markdown(m["content"])
+                meta = m.get("meta") or {}
+                v = meta.get("verification")
+                if v:
+                    chips = "".join(theme.citation(c.get("claimed", c), True)
+                                    for c in v.get("verified", []) or [])
+                    chips += "".join(theme.citation(c, False)
+                                     for c in v.get("unverified", []) or [])
+                    state = "normal" if v.get("ok") else "alarm"
+                    if chips:
+                        theme.raw(f'<div style="margin:.3rem 0 .1rem 0">'
+                                  f'{chips}</div>')
+                    theme.raw(theme.pill(v.get("summary", ""), state,
+                                        dot=False))
+                if meta.get("citations") and mode == "private":
+                    cits = meta["citations"][:4]
+                    picks = st.columns(len(cits))
+                    for i, c in enumerate(cits):
+                        if picks[i].button(f"Open {c.split()[0]}",
+                                           key=f"op_{m['id']}_{i}"):
+                            SS.focus = {"citation": c, "passage": ""}
+                            st.rerun()
+                if meta.get("model"):
+                    st.caption(f"{meta['model']} \u00b7 "
+                              f"{meta.get('elapsed_s', 0)}s \u00b7 "
+                              f"computed on this machine")
+
+        ag = _get_or_restore_agent(chat["id"]) if mode == "private" else None
+        pending = ag.pending if ag else None
+
+        if pending:
+            theme.raw(theme.pill(
+                f"{pending['name'].replace('_', ' ')} is waiting for approval",
+                "caution"))
+            st.markdown("Nothing has run. This is exactly what will happen "
+                        "if you approve it:")
+            args = pending["arguments"] or {}
+            if "code" in args:
+                st.code(args["code"], language="python")
+                extra = {k: v for k, v in args.items() if k != "code"}
+                if extra:
+                    st.json(extra)
+            else:
+                st.json(args)
+            a, b = st.columns(2)
+            if a.button("Approve and run", type="primary",
+                       use_container_width=True):
+                events = ag.approve()
+                _verify_and_store_private(chat["id"], ag.last_question, ag,
+                                          events)
+                st.rerun()
+            if b.button("Reject", use_container_width=True):
+                events = ag.reject("Declined by the operator.")
+                _verify_and_store_private(chat["id"], ag.last_question, ag,
+                                          events)
+                st.rerun()
+        else:
+            question = st.chat_input(
+                "Ask about an SOP, work order, incident or equipment tag"
+                if mode == "private" else
+                "Ask a question about the sources you've added")
+            if SS.queued and not question:
+                question = SS.queued
+                SS.queued = None
+            if question:
+                chatstore.add_message(chat["id"], "user", question)
+                chatstore.rename_if_default(chat["id"], question)
+                chatstore.touch(chat["id"])
+                SS.trace = []
+
+                if mode == "private":
+                    cached = answercache.get(question)
+                    if cached:
+                        chatstore.add_message(
+                            chat["id"], "assistant", cached["answer"],
+                            {"model": cached.get("model"),
+                             "citations": cached.get("citations", []),
+                             "verification": cached.get("verification"),
+                             "cached": True, "match": cached.get("match")})
+                    else:
+                        with st.spinner("Searching the corpus\u2026"):
+                            events = ag.ask(question)
+                        _verify_and_store_private(chat["id"], question, ag,
+                                                  events)
+                else:
+                    sources = chatstore.get_sources_text(chat["id"])
+                    history = [{"role": m["role"], "content": m["content"]}
+                              for m in chatstore.list_messages(chat["id"])[-12:-1]
+                              if m["role"] in ("user", "assistant")]
+                    with st.spinner("Answering from the added sources\u2026"):
+                        result = globalfetch.answer(
+                            question, sources, history,
+                            username=USER["username"])
+                    chatstore.add_message(
+                        chat["id"], "assistant", result["text"],
+                        {"model": result.get("model"),
+                         "elapsed_s": result.get("elapsed_s"),
+                         "citations": result.get("citations", []),
+                         "verification": result.get("verification")})
+                st.rerun()
+
+        steps = _trace_steps()
+        if steps:
+            with st.expander("How this answer was reached", expanded=False):
+                theme.trace(steps)
+
+        made = outputs.list_generated()
+        if made:
+            st.markdown("###### Files produced")
+            for f in made[:6]:
+                p = Path(f["path"])
+                if p.exists():
+                    st.download_button(f"{f['filename']} \u00b7 {f['size_kb']} KB",
+                                       data=p.read_bytes(),
+                                       file_name=f["filename"],
+                                       key=f"dl_{f['filename']}")
+
+    with col_b:
+        if mode == "private":
+            theme.raw(theme.panel_open("Source", "the page, not a paraphrase")
+                      + "</div>")
+            if not SS.focus:
+                st.caption("Answer a question, then open one of its "
+                          "citations. The original page appears here with "
+                          "the cited passage boxed.")
+            else:
+                cit = SS.focus["citation"]
+                with st.spinner(f"Rendering {cit}\u2026"):
+                    out = preview.render(cit, SS.focus.get("passage", ""))
+                if not out.get("ok"):
+                    st.warning(out.get("error", "Could not render this page."))
+                else:
+                    meta = preview.describe(out["doc_id"])
+                    theme.raw(theme.pill(f"page {out['page']} of "
+                                        f"{out['pages']}", "info", dot=False)
+                             + theme.pill("passage located" if out["located"]
+                                         else "passage not located",
+                                         "normal" if out["located"]
+                                         else "caution", dot=False))
+                    st.image(out["image"], use_container_width=True)
+                    st.caption(f"{out['filename']} \u2014 "
+                              f"{meta.get('doc_type', '')}. Highlight found "
+                              f"by {out['method']}.")
+                if st.button("Close source"):
+                    SS.focus = None
+                    st.rerun()
+        else:
+            theme.raw(theme.panel_open("Global Knowledge Sources",
+                                       "local inference · public web text")
+                      + "</div>")
+            url = st.text_input("Paste a public URL",
+                                label_visibility="collapsed",
+                                placeholder="https://example.com/article")
+            if st.button("+ Add Source", type="primary",
+                        use_container_width=True):
+                if not url.strip():
+                    st.warning("Paste a URL first.")
+                else:
+                    try:
+                        with st.spinner("Fetching (in an isolated process, "
+                                        "SSRF-checked)\u2026"):
+                            result = globalfetch.fetch_url(
+                                url.strip(), username=USER["username"])
+                        chatstore.add_source(
+                            chat["id"], url=url.strip(),
+                            final_url=result.get("final_url", url.strip()),
+                            title=result.get("title", ""),
+                            text=result.get("text", ""),
+                            added_by=USER["username"])
+                        st.rerun()
+                    except globalfetch.GlobalFetchError as exc:
+                        st.error(str(exc))
+
+            srcs = chatstore.list_sources(chat["id"])
+            if not srcs:
+                st.caption("No public sources added yet. Paste a URL above "
+                          "and click \u201c+ Add Source\u201d.")
+            for s in srcs:
+                theme.raw(theme.source_chip(s["label"], s["title"], s["url"]))
+                if st.button("Remove", key=f"rm_{s['id']}"):
+                    chatstore.remove_source(chat["id"], s["id"])
+                    st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# PAGE: Watch
+# ---------------------------------------------------------------------------
+def page_watch() -> None:
+    left, right = st.columns([3, 1], gap="medium")
+    with right:
+        st.markdown("###### Scan")
+        as_of = st.date_input("As of", value=date.today())
+        if st.button("Run scan", type="primary", use_container_width=True):
+            with st.spinner("Reading the register, the log and the matrix\u2026"):
+                watch = plantwatch.scan(as_of=as_of)
+            with st.spinner("Checking documents against each other\u2026"):
+                conf = conflicts.scan()
+            watch["findings"] = (watch.get("findings", [])
+                                 + conf.get("findings", []))
+            for sev, n in conf.get("counts", {}).items():
+                watch["counts"][sev] = watch["counts"].get(sev, 0) + n
+            watch["errors"] = watch.get("errors", []) + conf.get("errors", [])
+            watch["conflict_count"] = len(conf.get("findings", []))
+            order = {"alarm": 0, "caution": 1, "normal": 2}
+            watch["findings"].sort(key=lambda f: order.get(f.get("severity", ""), 3))
+            SS.watch = watch
+            st.rerun()
+        if SS.watch:
+            c = SS.watch.get("counts", {})
+            theme.tiles([theme.tile(str(c.get("alarm", 0)), "At alarm",
+                                    state="alarm"),
+                        theme.tile(str(c.get("caution", 0)), "At caution",
+                                  state="caution")])
+            st.caption(f"Scanned {SS.watch.get('rules_run', 0)} plant-state "
+                      f"rules and cross-checked documents \u00b7 "
+                      f"{S['kb'].get('chunks', 0)} indexed passages.")
+
+    with left:
+        if SS.watch is None:
+            st.markdown("###### Nothing scanned yet")
+            st.caption("Run a scan on the right to check the corpus.")
+        elif not SS.watch.get("findings"):
+            st.markdown("###### Clear")
+            st.caption(SS.watch.get("message", ""))
+        else:
+            st.markdown(f"###### {len(SS.watch['findings'])} findings as of "
+                       f"{SS.watch['as_of']}")
+            for i, f in enumerate(SS.watch["findings"]):
+                body = (theme._esc(f["detail"]) + " "
+                       + theme.citation(f["citation"], verified=True))
+                theme.raw(theme.finding(f["headline"], body,
+                                       f.get("metric", ""),
+                                       f.get("metric_label", ""),
+                                       f.get("severity", "caution")))
+                if f.get("follow_up") and st.button("Ask about this",
+                                                     key=f"fu_{i}"):
+                    SS.queued = f["follow_up"]
+                    SS.page = "chat"
+                    st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# PAGE: Corpus
+# ---------------------------------------------------------------------------
+def page_corpus() -> None:
+    c1, c2 = st.columns([1, 1], gap="medium")
+    with c1:
+        theme.tiles([
+            theme.tile(str(S["kb"].get("distinct_documents", 0)), "Documents",
+                      state="info"),
+            theme.tile(str(S["kb"].get("chunks", 0)), "Passages", state="info"),
+            theme.tile(str(S["cache"]["entries"]), "Cached answers",
+                      "cleared on rebuild", state="idle"),
+        ])
+    with c2:
+        up = st.file_uploader("Add documents", accept_multiple_files=True,
+                             label_visibility="collapsed")
+        if up:
+            for f in up:
+                (Path(config.UPLOADS) / f.name).write_bytes(f.getbuffer())
+            st.success(f"Saved {len(up)} file(s). Rebuild to index them.")
+        b1, b2 = st.columns(2)
+        if b1.button("Rebuild index", type="primary", use_container_width=True):
+            bar = st.progress(0.0, text="Starting")
+            rep = kb.build_index(progress=lambda m, p:
+                                bar.progress(min(max(p, 0.0), 1.0), text=m))
+            bar.progress(1.0, text="Done")
+            answercache.clear()
+            SS.watch = None
+            st.success(f"Indexed {rep['chunks']} passages from "
+                     f"{rep['documents']} documents in {rep['elapsed_s']}s.")
+        if b2.button("Clear answer cache", use_container_width=True):
+            st.info(f"Cleared {answercache.clear()} cached answers.")
+
+    docs = kb.documents()
+    if docs:
+        st.dataframe([{"Document": d["doc_id"], "Title": d["title"],
+                      "Type": d["doc_type"], "Passages": d["chunks"],
+                      "Pages": d["pages"]} for d in docs],
+                    use_container_width=True, hide_index=True)
+    else:
+        st.caption("Nothing indexed yet. Rebuild the index to begin.")
+
+    with st.expander("Equipment tags found in the corpus"):
+        tags = kb.all_tags()
+        if tags:
+            st.dataframe([{"Tag": t["tag"], "Mentions": t["mentions"],
+                          "Documents": ", ".join(t["documents"])}
+                         for t in tags], use_container_width=True,
+                        hide_index=True)
+        else:
+            st.caption("Build the index to see tags.")
+
+
+# ---------------------------------------------------------------------------
+# PAGE: Security (merges Trust + Isolation into one judge-facing page)
+# ---------------------------------------------------------------------------
+def page_security() -> None:
+    st.markdown("### Security & Sovereignty Architecture")
+    st.caption("How this workbench protects company data and guarantees "
+              "on-premise execution.")
+
+    c1, c2 = st.columns(2, gap="medium")
+    with c1:
+        html = (theme.spec_card_open("PRIVATE MODE (DEFAULT)", "normal")
+               + theme.spec_row("AI Inference", f"LOCAL ({config.CHAT_MODEL})",
+                                "normal")
+               + theme.spec_row("Knowledge", "Private company data (on-premise)")
+               + theme.spec_row("Vector storage", "Local index (FAISS/keyword)")
+               + theme.spec_row("External AI", "NONE (zero data leaves server)",
+                                "normal")
+               + theme.spec_row("Web access", "BLOCKED (fully air-gapped)",
+                                "normal")
+               + "</div>")
+        theme.raw(html)
+    with c2:
+        html = (theme.spec_card_open("GLOBAL MODE", "info")
+               + theme.spec_row("AI Inference", f"LOCAL ({config.CHAT_MODEL})",
+                                "info")
+               + theme.spec_row("Knowledge", "Public web sources (explicit URLs)")
+               + theme.spec_row("Fetching", "Isolated subprocess, SSRF-checked",
+                                "info")
+               + theme.spec_row("External AI", "NONE (strictly local inference)",
+                                "normal")
+               + theme.spec_row("Web access", "ENABLED (SSRF-protected fetch only)",
+                                "caution")
+               + "</div>")
+        theme.raw(html)
+
+    st.markdown("")
+    theme.guarantee(
+        "<b>Important guarantee:</b> Global mode fetches public content "
+        "through a separate, isolated process that never shares memory "
+        "with the reasoning process. The process that thinks about your "
+        "data is the same process proven, by <code>core/netguard.py</code>, "
+        "to be incapable of an outbound connection \u2014 fetching happens "
+        "elsewhere, on purpose, and every fetch is logged.")
+
+    st.markdown("")
+    theme.checkgrid([
+        "Session-based authentication with admin approval workflow",
+        "Role-based access control (Admin / Operator / Employee)",
+        "Strict company-data isolation between Private and Global modes",
+        "Hash-chained, tamper-evident audit logging for every query, "
+        "approval and fetch",
+        "Local-only models via Ollama \u2014 no cloud LLM APIs configured",
+        "SSRF defence: loopback, private IPs and cloud metadata blocked "
+        "on every fetch",
+        "Citations mechanically verified before being shown, not just "
+        "requested by prompt",
+        "Approval gate: code execution and file writes pause for a "
+        "human click",
+    ])
+
+    st.markdown("---")
+    st.markdown("###### Audit chain")
+    chain = S["chain"]
+    theme.tiles([
+        theme.tile("intact" if chain["ok"] else "broken", "Audit chain",
+                  state="normal" if chain["ok"] else "alarm"),
+        theme.tile(str(chain.get("records", 0)), "Records", state="info"),
+        theme.tile(str(audit.stats().get("this_session", 0)), "This session",
+                  audit.SESSION_ID, state="idle"),
+    ])
+    a, b, c = st.columns(3)
+    if a.button("Verify the chain", type="primary", use_container_width=True):
+        v = audit.verify()
+        (st.success if v["ok"] else st.error)(v["message"])
+    if b.button("Export report", use_container_width=True):
+        st.code(audit.export_report(), language="text")
+    if c.button("Run sandbox self-test", use_container_width=True):
+        with st.spinner("Running legitimate and hostile code\u2026"):
+            r = sandbox.self_test()
+        (st.success if r["passed"] else st.error)(
+            "Every control behaved as designed." if r["passed"]
+            else "A control did not behave as designed.")
+        st.dataframe(r["cases"], use_container_width=True, hide_index=True)
+
+    with st.expander("Break the chain on purpose"):
+        st.markdown("Edits a byte of the log, re-verifies, then restores it "
+                   "\u2014 so you can show the chain catching an edit "
+                   "rather than describing how it would.")
+        if st.button("Tamper, verify, restore"):
+            p = Path(config.AUDIT_FILE)
+            if not p.exists() or p.stat().st_size == 0:
+                st.warning("There is no audit log to tamper with yet.")
+            else:
+                original = p.read_bytes()
+                try:
+                    lines = original.split(b"\n")
+                    i = next(k for k, ln in enumerate(lines) if ln.strip())
+                    lines[i] = lines[i].replace(b'"actor":"system"',
+                                                b'"actor":"SYSTEM"', 1)
+                    p.write_bytes(b"\n".join(lines))
+                    bad = audit.verify()
+                    st.error(f"After editing one byte: {bad['message']}")
+                finally:
+                    p.write_bytes(original)
+                good = audit.verify()
+                st.success(f"After restoring the file: {good['message']}")
+
+    st.markdown("---")
+    st.markdown("###### Network isolation")
+    n = S["net"]
+    theme.tiles([
+        theme.tile(str(n["external_attempts_blocked"]), "Blocked outbound",
+                  state="normal"),
+        theme.tile(str(n["dns_lookups_blocked"]), "Blocked lookups",
+                  state="normal"),
+        theme.tile(str(n["local_connections_allowed"]), "Loopback allowed",
+                  n["ollama_host"], state="info"),
+    ])
+    if st.button("Attempt an outbound connection", type="primary"):
+        with st.spinner("Trying to reach a public address, on purpose\u2026"):
+            r = netguard.self_test()
+        (st.success if r["passed"] else st.error)(r["summary"])
+        st.dataframe(r["probes"], use_container_width=True, hide_index=True)
+    with st.expander("Attestation"):
+        st.code(netguard.attestation_text(), language="text")
+
+
+# ---------------------------------------------------------------------------
+# PAGE: Admin
+# ---------------------------------------------------------------------------
+def page_admin() -> None:
+    if USER["role"] != "admin":
+        st.error("Administrator role required.")
+        return
+
+    st.markdown("### Admin Management Panel")
+    st.caption("User approvals, role-based access management, company "
+              "isolation & audit logging.")
+
+    cnt = accounts.counts()
+    theme.tiles([
+        theme.tile(str(cnt["total"]), "Total users", state="idle"),
+        theme.tile(str(cnt["pending"]), "Pending requests",
+                  state="caution" if cnt["pending"] else "normal"),
+        theme.tile(str(cnt["approved"]), "Active users", state="normal"),
+        theme.tile(str(cnt["disabled"]), "Disabled users",
+                  state="alarm" if cnt["disabled"] else "idle"),
+        theme.tile(str(cnt["employees"]), "Employees", state="idle"),
+        theme.tile(str(cnt["operators"]), "Operators", state="idle"),
+        theme.tile(str(cnt["admins"]), "Administrators", state="idle"),
+    ])
+
+    tab_pending, tab_users, tab_audit = st.tabs(
+        ["Pending Requests", "User Management", "Activity / Audit Logs"])
+
+    with tab_pending:
+        pending = accounts.list_users("pending")
+        if not pending:
+            st.caption("No pending registration requests.")
+        for u in pending:
+            cols = st.columns([2, 2, 1, 1, 1])
+            cols[0].markdown(f"**{u['full_name']}**  \n`{u['username']}`")
+            cols[1].markdown(u["company"])
+            role = cols[2].selectbox("Role", accounts.ROLES,
+                                     index=accounts.ROLES.index("employee"),
+                                     key=f"role_{u['username']}",
+                                     label_visibility="collapsed")
+            if cols[3].button("Approve", key=f"appr_{u['username']}",
+                             use_container_width=True):
+                accounts.approve(u["username"], approved_by=USER["username"],
+                                role=role)
+                audit.log("user.approved", {"username": u["username"],
+                                           "role": role}, actor=USER["username"])
+                st.rerun()
+            if cols[4].button("Reject", key=f"rej_{u['username']}",
+                             use_container_width=True):
+                accounts.reject(u["username"])
+                audit.log("user.rejected", {"username": u["username"]},
+                         actor=USER["username"])
+                st.rerun()
+
+    with tab_users:
+        all_users = accounts.list_users()
+        st.dataframe(
+            [{"Full name": u["full_name"], "Username": u["username"],
+              "Role": u["role"], "Company": u["company"],
+              "Status": u["status"]} for u in all_users],
+            use_container_width=True, hide_index=True)
+        st.markdown("###### Actions")
+        target = st.selectbox("User", [u["username"] for u in all_users
+                                       if u["username"] != USER["username"]])
+        if target:
+            t = accounts.get_user(target)
+            a, b, c = st.columns(3)
+            if t["status"] == "approved":
+                if a.button("Disable", use_container_width=True):
+                    accounts.disable(target)
+                    audit.log("user.disabled", {"username": target},
+                             actor=USER["username"])
+                    st.rerun()
+            else:
+                if a.button("Enable", use_container_width=True):
+                    accounts.enable(target, approved_by=USER["username"])
+                    audit.log("user.enabled", {"username": target},
+                             actor=USER["username"])
+                    st.rerun()
+            if b.button("Remove", use_container_width=True):
+                accounts.remove(target)
+                audit.log("user.removed", {"username": target},
+                         actor=USER["username"])
+                st.rerun()
+
+    with tab_audit:
+        records = audit.read_all(limit=200)
+        v = audit.verify()
+        theme.raw(theme.pill(v["message"], "normal" if v["ok"] else "alarm",
+                            dot=False))
+        st.dataframe(
+            [{"Timestamp": r.get("ts"), "User": r.get("actor"),
+              "Action": r.get("event"),
+              "Details": json.dumps(r.get("payload", {}), default=str)[:120]}
+             for r in reversed(records)],
+            use_container_width=True, hide_index=True)
+
+
+# ---------------------------------------------------------------------------
+# Route
+# ---------------------------------------------------------------------------
+{
+    "chat": page_chat, "watch": page_watch, "corpus": page_corpus,
+    "security": page_security, "admin": page_admin,
+}.get(SS.page, page_chat)()
+
+
+# ---------------------------------------------------------------------------
+# Title block
+# ---------------------------------------------------------------------------
+theme.title_block([
+    ("Plant / unit", config.ORG.split()[0] + " \u00b7 CDU-2", "idle"),
+    ("Corpus", f"{S['kb'].get('distinct_documents', 0)} docs / "
+              f"{S['kb'].get('chunks', 0)} passages",
+     "info" if S["kb"].get("ready") else "caution"),
+    ("Audit chain", f"{S['chain'].get('records', 0)} records \u00b7 "
+                   f"{'intact' if S['chain']['ok'] else 'BROKEN'}",
+     "normal" if S["chain"]["ok"] else "alarm"),
+    ("Egress", f"{S['net']['external_attempts_blocked']} blocked",
+     "normal" if config.ENFORCE_AIRGAP else "alarm"),
+    ("Model", config.CHAT_MODEL,
+     "normal" if S["llm"].get("reachable") else "alarm"),
+    ("User", f"{USER['username']} \u00b7 {USER['role']}", "idle"),
+])
