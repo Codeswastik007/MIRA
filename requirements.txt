@@ -1,14 +1,34 @@
-streamlit
-requests
-numpy
-pdfplumber
-pypdfium2
-pypdf
-pytesseract
-Pillow
-python-docx
-openpyxl
-python-pptx
-reportlab
-matplotlib
-pandas
+# Core app
+streamlit>=1.40
+bcrypt>=4.0
+
+# Document extraction (extract.py) & source preview (core/preview.py)
+pdfplumber>=0.11
+pymupdf>=1.24
+pillow>=10.0
+pytesseract>=0.3.10
+
+# Retrieval / data (config.py's sandbox allow-list confirms these are used)
+pandas>=2.0
+numpy>=1.26
+
+# Generated documents (core/outputs.py — docx/xlsx/pptx/charts)
+python-docx>=1.1
+openpyxl>=3.1
+python-pptx>=0.6
+matplotlib>=3.8
+
+# Local model calls (core/llm.py talks to Ollama's REST API)
+requests>=2.31
+
+# -----------------------------------------------------------------------
+# NOTE: this list was compiled from what's confirmed by file contents and
+# config.py's sandbox import allow-list, not from a frozen `pip freeze`.
+# Run the app once, and for any "ModuleNotFoundError", add that package
+# here. Once everything runs clean, regenerate this file properly with:
+#
+#   pip freeze > requirements.txt
+#
+# — that captures your EXACT working versions and is worth doing before
+# your final submission, so a teammate's fresh install matches yours.
+# -----------------------------------------------------------------------

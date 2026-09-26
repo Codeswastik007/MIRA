@@ -1,109 +1,116 @@
-# Sovereign AI Workbench — SIH26117 (MRPL)
+# MIRA — Sovereign AI Workbench
 
-An air-gapped, local AI assistant for refinery documents: ingest SOPs,
-maintenance logs, inspection checklists and incident reports, ask questions
-grounded in them, get audited calculations and generated Word/Excel/
-PowerPoint/PDF reports out — all on one laptop, no internet required.
+**Smart India Hackathon 2026 · Problem Statement SIH26117 · Team LocalHost (S155)**
 
-## Folder structure
+An on-premise, agentic AI workbench for confidential industrial document intelligence — built for **Mangalore Refinery and Petrochemicals Limited (MRPL)**.
+
+MIRA (Multi-Modal Intelligent Retrieval and Automation) lets a plant engineer ask questions across SOPs, incident reports, maintenance logs, and inspection checklists in plain English, and get back cited, verifiable answers — without a single byte of company data ever leaving the machine it runs on.
+
+---
+
+## Why this exists
+
+Refinery operations run on paper: SOPs, safety circulars, HAZOP registers, work orders, scanned handover logs. Finding the right fact today means digging through folders by hand. Sending that data to a cloud AI service isn't an option for confidential industrial work — so MIRA runs entirely local, with every safety property proven in code, not just claimed in a slide.
+
+## What makes it different
+
+| Feature | What it does |
+|---|---|
+| **Proven air-gap** | The process is code-level incapable of an outbound connection — not just "offline by convention." Demonstrable live: try to reach the internet, watch it get blocked and logged, even with Wi-Fi on. |
+| **Tamper-evident audit trail** | Every query, approval, and file generated is hash-chained. Edit one byte anywhere in the log and verification catches it instantly. |
+| **Hybrid retrieval** | Dense embeddings + BM25 keyword search + exact equipment-tag matching (`P-2104A` ≠ `P-2104B`, and pure semantic search gets that wrong). |
+| **Mechanical citation verification** | Every answer's citations are checked in code against what was actually retrieved — not just requested by prompt. Unverified claims are flagged, never hidden. |
+| **Plant Watch** | Scans the corpus unprompted and surfaces overdue actions, expiring certifications, and out-of-limit readings before anyone asks. |
+| **Conflict detection** | Cross-checks documents against each other — a safety restriction that contradicts a scheduled job, or a procedure referencing an unapproved draft revision. |
+| **Human approval gate** | Code execution and file generation pause for an explicit human click. Nothing runs unattended. |
+| **Private / Global knowledge modes** | Private mode answers only from indexed company documents. Global mode answers only from explicit, user-approved public URLs — fetched through an isolated subprocess so the reasoning engine itself never touches the network. |
+| **Role-based accounts** | Registration → admin approval → Admin / Operator / Employee roles, all logged. |
+
+## Architecture
 
 ```
-project_root/
-  config.py           every setting: models, folders, limits, feature flags
-  agent.py            the reasoning loop: LLM + tools + approval gate
-  app.py              Streamlit UI (thin — renders agent.py, no logic of its own)
-  requirements.txt
-  core/
-    __init__.py
-    llm.py            the only file that talks to Ollama (chat, embed, vision)
-    kb.py             hybrid search: dense + BM25 + exact tag match, fused with RRF
-    chunker.py        splits extracted text into searchable chunks, finds tags
-    extract.py        PDF/DOCX/image -> text, with OCR fallback for scans
-    sandbox.py         runs model-written Python safely (static check + subprocess + rlimits)
-    outputs.py         generates docx/xlsx/pptx/pdf/png with a provenance stamp
-    netguard.py        blocks any outbound socket except loopback, provably
-    audit.py           hash-chained, tamper-evident log of everything that happened
-  data/
-    documents/         the corpus
-    uploads/           documents added at demo time
-    index/             chunks.json, vectors.npy, index_meta.json
-    eval/              golden_questions.json (see below)
-    generated/         docx/xlsx/pptx/png the agent produces
-    logs/               audit_chain.jsonl
-    sandbox/            scratch space for executed code
+Browser  ──►  Streamlit app (app.py)
+                 │
+                 ├── core/accounts.py     user accounts, roles, approval workflow
+                 ├── core/chatstore.py    persisted chats & messages
+                 ├── core/kb.py           hybrid retrieval (dense + BM25 + tags)
+                 ├── core/llm.py          local model calls via Ollama
+                 ├── core/citecheck.py    mechanical citation verification
+                 ├── core/plantwatch.py   unprompted findings scan
+                 ├── core/conflicts.py    cross-document contradiction checks
+                 ├── core/globalfetch.py  Global-mode answer pipeline
+                 ├── services/fetcher.py  isolated subprocess — the ONLY thing
+                 │                        that may open a socket, ever
+                 ├── core/sandbox.py      restricted code execution for the agent
+                 ├── core/audit.py        hash-chained tamper-evident log
+                 ├── core/netguard.py     process-level air-gap enforcement
+                 └── agent.py             tool-calling agent loop + approval gate
+
+Ollama (local)  ◄── qwen2.5:7b-instruct (chat) · nomic-embed-text (embeddings)
 ```
 
-Everything under `core/` uses absolute imports (`from core import audit`),
-which is why the folder layout above has to match exactly — `config.py`,
-`agent.py` and `app.py` sit one level above the `core/` package.
-
-## The two demo differentiators
-
-1. **Air-gap enforcement, proven not claimed.** `netguard.install()` (called
-   once, at the top of `app.py`) patches this process's socket layer so it
-   physically cannot open a connection to anything but `127.0.0.1`. You can
-   leave Wi-Fi on during the demo and run the self-test on the **Air-Gap**
-   tab — it deliberately tries to reach a public address and you watch it
-   get blocked, live, with a counter.
-
-2. **Human approval gate.** Anything that runs code (`run_python_calculation`)
-   or writes a file (`generate_document`, `generate_spreadsheet`,
-   `generate_chart`) pauses. The model's request sits in `agent.pending`,
-   the UI shows exactly what it wants to do, and nothing executes until a
-   person clicks Approve. This is real — verified end to end, not a UI mock.
-
-## Why hybrid search instead of a vector database (ChromaDB)
-
-A refinery question is half meaning, half identifier: *"what's the alert
-limit for P-2104B?"* Embeddings are good at "alert limit" and bad at
-"P-2104B" — a pure vector store will happily confuse P-2104B with P-2104A
-because they're nearly identical in embedding space. `kb.py` runs three
-searches (dense cosine, BM25, exact tag match) and fuses them with
-Reciprocal Rank Fusion, so an exact tag hit always outranks a fuzzy
-semantic near-miss. It's plain numpy + stdlib — no extra install, no extra
-failure mode, and if the corpus ever grew past a few hundred thousand
-chunks the seam to swap in FAISS is exactly `kb.search()`'s signature.
-
-## Running it
+## Running it locally
 
 ```bash
-pip install -r requirements.txt --break-system-packages   # Linux/macOS shown; Windows: drop the flag
+# 1. Install dependencies
+pip install -r requirements.txt
+
+# 2. Make sure Ollama is running with the models pulled
 ollama pull qwen2.5:7b-instruct
 ollama pull nomic-embed-text
-ollama serve                       # separate terminal, leave running
+ollama serve
+
+# 3. Set your admin password (first run only — creates the bootstrap admin account)
+export ADMIN_PASSWORD="choose-a-real-password"      # Mac/Linux
+$env:ADMIN_PASSWORD = "choose-a-real-password"       # Windows PowerShell
+
+# 4. Run it
 streamlit run app.py
 ```
 
-First run: go to the **Knowledge Base** tab, upload documents (or point
-`data/documents/` at the pre-built corpus), click **Rebuild index**. Only
-then will the Chat tab have anything to answer from.
+First login: username `admin`, password whatever you set above.
 
-Tesseract OCR is a separate Windows install (not pip) — needed only for
-scanned/image documents. `config.py` has the common install-path guesses
-built in; the `.exe` itself has to be downloaded and installed manually on
-each laptop.
+## Project structure
 
-## Testing the tool-calling loop
+```
+├── app.py                  Streamlit interface — the whole app's entry point
+├── config.py                All configuration in one place
+├── agent.py                  Tool-calling agent loop + approval gate
+├── requirements.txt
+├── .streamlit/config.toml    Streamlit theme (dark, matches ui/theme.py)
+├── ui/
+│   └── theme.py              Design system — every panel, pill, and color
+├── services/
+│   └── fetcher.py             Isolated SSRF-safe URL fetcher (Global mode)
+├── core/                      Engine room — see architecture diagram above
+├── scripts/                   Synthetic corpus generator
+│   ├── make_corpus.py
+│   ├── corpus_spec.py
+│   ├── build_pdfs.py
+│   ├── build_office.py
+│   └── build_scanned.py
+├── docs/                      Pitch materials (judge Q&A, pitch script, etc.)
+└── data/                      Runtime-generated — gitignored, not in the repo
+```
 
-Test read-only first, before anything sandbox/document related:
+## Honest limitations
 
-> "What is SOP-CDU2-014 about?"
+Said openly, on purpose — a project that names its own limits is more credible, not less:
 
-This should call `search_knowledge_base`, not pause for approval, and answer
-with a citation. Once that works, try something that should trigger the
-approval gate:
+- The air-gap guarantee covers this Python process; it is not a claim about the entire machine or network.
+- Tamper-evidence detects *alteration* of the audit log; it cannot detect a log file being deleted outright.
+- The corpus is synthetic, built to be internally consistent and to exercise every extraction path — it is explicitly not real MRPL data.
+- Sandbox code execution is prototype-grade: sufficient to demonstrate the control, not hardened for production.
 
-> "Calculate the average of these vibration readings: 3.9, 4.2, 5.1, 7.8, 9.4"
+## Team — LocalHost (S155)
 
-You should see an Approve/Reject prompt before any code runs.
+| Name | Role |
+|---|---|
+| _add yourself_ | |
+| _add teammate_ | |
+| _add teammate_ | |
+| _add teammate_ | |
 
-## What's still needed before demo day (tracked separately)
+## License
 
-- Populate `data/eval/golden_questions.json` with real questions/answers once
-  the corpus is final (`golden_questions.json` at the project root is a
-  starter template showing the shape — move it into `data/eval/`).
-- Confirm Tesseract is installed on both laptops.
-- Run `kb.build_index()` once against the real corpus and confirm it worked.
-- Local Qwen install on the RTX 3050 laptop (currently borrowing the RTX
-  5060 over the network as a stopgap — `netguard.py` will block that once
-  each laptop runs its own independent copy, which is the actual fix).
+_Not yet decided as a team — add one here if you want the repo to have one. Not required for the hackathon submission itself._
