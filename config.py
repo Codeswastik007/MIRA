@@ -12,7 +12,9 @@ from pathlib import Path
 # Folders (created automatically on import)
 # ---------------------------------------------------------------------------
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
+# SIH_DATA_DIR lets tests (and side-by-side demo copies) point every runtime
+# path somewhere other than the repo's own data/ folder.
+DATA = Path(os.environ.get("SIH_DATA_DIR") or ROOT / "data")
 DOCUMENTS = DATA / "documents"          # the corpus
 UPLOADS = DATA / "uploads"              # documents added at demo time
 INDEX = DATA / "index"                  # knowledge base files

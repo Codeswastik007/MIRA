@@ -18,3 +18,7 @@ data/sandbox/
 .env
 venv/
 .venv/
+data/uploads/
+
+# Test / tooling caches
+.pytest_cache/
