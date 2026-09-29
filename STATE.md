@@ -9,13 +9,49 @@ existing `SIH_TESSERACT_CMD` env var).
 (the models are being downloaded separately). See §3b._
 
 ### TL;DR — fix before any demo
-1. **Windows checkout corrupts the central incident report PDF** (`.gitattributes` `* text=auto`). A rebuild silently drops it from the index.
-2. **Source viewer crashes** (`core/preview.py` is a copy of plantwatch.py).
-3. **Tamper demo is a no-op**: it shows "Chain intact" after "editing".
-4. **Fresh clone can't log in**: the committed `accounts.db` ignores `ADMIN_PASSWORD`.
-5. **Streamlit phones `checkip.amazonaws.com` at startup**, before netguard.
-6. **PDF output fails**: `reportlab` is missing from requirements.
-7. **R2 (multi-model router) doesn't exist.**
+1. ✅ ~~**Windows checkout corrupts the central incident report PDF**~~, fixed in pass 1
+2. **Source viewer crashes** (`core/preview.py` is a copy of plantwatch.py). Pass 2, item 2.
+3. ✅ ~~**Tamper demo is a no-op**~~, fixed in pass 1
+4. ✅ ~~**Fresh clone can't log in**~~, fixed in pass 1
+5. **Streamlit phones `checkip.amazonaws.com` at startup**, before netguard. Pass 2, item 6.
+6. ✅ ~~**PDF output fails**~~, fixed in pass 1
+7. **R2 (multi-model router) doesn't exist.** Not scheduled yet.
+
+---
+
+## 0. Fix log
+
+### Pass 1 (branch `fix/audit-pass-1`): items 1, 3, 4, 5, 7, 11, 12
+
+| Item | Commit | What changed | Regression tests |
+|---|---|---|---|
+| 12 | `1bcda68` | `gitignore` renamed to `.gitignore` (none of its rules had ever applied). Now covers `.venv/`, caches and `data/uploads/`. Added the pytest harness; tests run against a throwaway `SIH_DATA_DIR` (new env override in `config.py`). | `test_repo_hygiene.py` (2) |
+| 1 | `b1e0104` | `.gitattributes` marks pdf/png/jpg/docx/xlsx/pptx/db/npy/etc. as binary. Binaries re-checked out byte-exact from their intact blobs, then `git add --renormalize .` (no blob changed). `build_index()` returns `failed` (filename + reason), writes a `kb.index_failed` audit record per file, and lists failures in `kb.indexed`. The Corpus page shows a red list of unindexed files after a rebuild and on every visit (`kb.failed_documents()`, which also reads older index metadata). | `test_corpus_integrity.py` (17): attrs, every corpus PDF parses, INC extracts to ≥10 chunks, truncated PDF is reported + audited |
+| 4 | `119098d` | `audit._last_record()` read a fixed 8 KB tail. It now reads backwards block by block until it has a complete line. | `test_audit_chain.py` (9): record sizes 100 B–100 KB around the old boundary, successor linkage, blank trailing lines. 6 of them fail on the old code. |
+| 3 | `a352573` | `audit.tamper_drill()` parses a record, edits a field, re-serializes it exactly as `log()` does, and verifies a byte-exact **copy**, so the live log is never modified. `verify(path)` reports `first_bad_index`. The Security page shows the edited record, BROKEN at that index, and "Real log: intact". | `test_audit_chain.py` (+8): detection at exact index 0/3/6, payload field, empty log, out of range, deleted record |
+| 5 | `e71c285` | `data/accounts.db` untracked (+ WAL/SHM ignored). The admin is seeded from `ADMIN_PASSWORD` when the DB has no admin. The app **refuses to run** (error screen, `st.stop()`) if `ADMIN_PASSWORD` is unset, a placeholder (including the README's old example) or under 8 characters. README updated. | `test_accounts.py` (15), including real-app AppTest runs for the refusal and first sign-in |
+| 7 | `da0c59f` | `requirements.txt` fully pinned. Added `reportlab`, `pypdf`, and the directly imported `pypdfium2`. `requirements-dev.txt` adds pytest. | `test_requirements.py` (2): every third-party import declared + pinned (verified it fails when reportlab/pypdf are removed). `test_outputs.py` (5): DOCX/XLSX/PPTX/PDF/PNG generated and re-opened. **Both pass in a brand-new venv installed only from `requirements-dev.txt`.** |
+| 11 | `105edd6` | New audit events: `user.login`, `user.login_failed` (attempted username + reason, never the password), `user.logout`, `chat.question`, `answer.cache_hit`, `source.viewed`, `corpus.upload` (name, size, sha256). `Agent.approve(actor)` and `reject(actor, …)` record the signed-in username instead of `"human"`. Uploads go through `kb.save_upload()`, which keeps only the base name. | `test_audit_coverage.py` (9): unit + AppTest (failed login → login → logout; question → cache hit → source view) |
+
+**Test suite: 68 passed** (`.venv/Scripts/python -m pytest`), ~21 s, no LLM needed.
+
+**Golden retrieval eval** (`scripts/eval_retrieval.py`, new): run from the fixed checkout with Tesseract + nomic embeddings: 13 files, 89 chunks, **0 failed to index**.
+- All required docs retrieved: **13/15**
+- At least one required doc: **15/15**
+- Facts in context: **28/29**
+- Search latency: median 0.03 s, max 0.08 s
+
+Before pass 1 the same checkout dropped INC-2026-0042 and scored 11/15. Remaining misses: "what is blocking the seal upgrade" (no SC-2026-11, SPR-ROT-001) and "every document that mentions P-2104B" (no SOP-CDU2-014).
+
+**Caveats found while fixing**
+- The bcrypt hashes in the old `accounts.db` remain in git history. Rewriting history is your call.
+- `data/chats.db`, the audit log, `data/index/` and `data/generated/` are now matched by `.gitignore` but **still tracked**. They need the same `git rm --cached` treatment (not in pass 1 scope).
+- The committed `data/index/` is still the stale 11-doc build. Rebuild and re-commit it, or stop tracking it and build on first run.
+- `test_app_audits_question_cache_hit_and_source_view` clicks "Open SOP-CDU2-014". The audit event is written, but the page then raises `AttributeError: preview.render` (item 2). The test only asserts the audit event.
+- "Refuse to start" is enforced when the app script runs (first page load). A process-level refusal belongs in the pass-2 launcher (item 6).
+
+### Pass 2 (pending): items 2, 6, 8, 9, 10
+Source viewer, pre-import netguard launcher + Streamlit config, sandbox hardening, Plant Watch false alarms, Global mode lockdown + SSRF.
 
 ---
 
@@ -218,11 +254,11 @@ subprocesses or other processes. The README states this honestly.
 | R4c | Engineering drawings | `extract.extract_image`, `llm.describe_image` | **Partial.** OCR alone recovers only 2 tags from the P&ID. Vision is disabled in the UI rebuild path and untested. No symbol or tag understanding. | Not demoable well yet |
 | R4d | Photos | same as R4c | **Partial.** Only via vision if enabled. There's no chat-time "attach an image" flow. | none |
 | R5 | Retrieval grounding on org docs | `core/kb.py`, `core/citecheck.py`, `agent._system_prompt` | **Done** (hybrid + tag boost + mechanical cite check). Caveat: bug 10. | Ask "What is the alert limit for P-2104B vs P-2104A?" |
-| R6 | Real deliverables: DOCX/XLSX/PPTX | `core/outputs.py`, agent tools | **Done** (PDF broken until reportlab is added) | "Make a 1-page Word report / a briefing deck on P-2104B return to service" |
+| R6 | Real deliverables: DOCX/XLSX/PPTX | `core/outputs.py`, agent tools | **Done**. PDF works as of pass 1; all 5 formats are covered by tests/test_outputs.py. | "Make a 1-page Word report / a briefing deck on P-2104B return to service" |
 | R6b | Working code as a deliverable | `core/sandbox.py` | **Partial.** Code runs and is shown in the approval card, but it is never saved or exported as a `.py` or notebook. | Approval card shows the code |
 | R6c | Calculations with steps shown | `sandbox` + approval card | **Partial.** The code is visible before running. The result shows only `Computed: <result>` in the trace. There's no step-by-step calc sheet in the answer or deliverable, and nothing forces the LLM to use the sandbox (prompt only). | none |
 | R7 | Visible proof nothing leaves the machine | `netguard.py`, Security page, title block "Egress", `audit.py` | **Partial.** Good in-process proof and attestation. Undermined by the startup leak (not counted), the tamper demo no-op, and missing query/login audit events. | Security page |
-| R8 | Every action logged (our rule) | `core/audit.py` callers | **Partial.** There is no event for a user question, login/failed login/logout, cache hit, upload, source view or LLM call. Approvals are logged as `actor="human"`, not the username. | Admin → Activity / Audit Logs |
+| R8 | Every action logged (our rule) | `core/audit.py` callers | **Mostly done (pass 1).** Questions, logins/failed logins/logouts, cache hits, uploads, source views and named approvals are logged. Still not logged: individual LLM calls, Plant Watch "Ask about this" clicks as a separate event, and file downloads. | Admin → Activity / Audit Logs |
 
 ---
 
@@ -230,17 +266,17 @@ subprocesses or other processes. The README states this honestly.
 
 | # | Risk | Bug | Location | Repro |
 |---|---|---|---|---|
-| 0 | 🔴 Critical | On any Windows clone, `* text=auto` converts 6 reportlab PDFs to CRLF. `INC-2026-0042` (the narrative centre of the demo) becomes unparseable, and the first "Rebuild index" silently drops it (0 chunks, the error shows only in per-doc notes). | `.gitattributes` | `git ls-files --eol data/documents/`, then rebuild |
+| 0 | ✅ Fixed (pass 1) | On any Windows clone, `* text=auto` converts 6 reportlab PDFs to CRLF. `INC-2026-0042` (the narrative centre of the demo) becomes unparseable, and the first "Rebuild index" silently drops it (0 chunks, the error shows only in per-doc notes). | `.gitattributes` | `git ls-files --eol data/documents/`, then rebuild |
 | 1 | 🔴 Critical | Clicking any "Open <DOC>" citation button crashes the page with AttributeError. The source viewer module was overwritten by a plantwatch copy. | `app.py:545-549`, `core/preview.py` | Ask any cited question, click "Open …" |
-| 2 | 🔴 Critical | The tamper demo can't tamper. It shows an error box that says "Chain intact". | `app.py:808` (compact-JSON needle vs spaced JSON in `audit.py:619`) | Security → Break the chain → Tamper |
-| 3 | 🔴 High | A fresh clone can't sign in. The committed `accounts.db` has an admin with an unknown password, so `ADMIN_PASSWORD` is ignored. | `data/accounts.db`, `app.py:68-71`, `accounts.init` | Follow the README |
+| 2 | ✅ Fixed (pass 1) | The tamper demo can't tamper. It shows an error box that says "Chain intact". | `app.py:808` (compact-JSON needle vs spaced JSON in `audit.py:619`) | Security → Break the chain → Tamper |
+| 3 | ✅ Fixed (pass 1) | A fresh clone can't sign in. The committed `accounts.db` has an admin with an unknown password, so `ADMIN_PASSWORD` is ignored. | `data/accounts.db`, `app.py:68-71`, `accounts.init` | Follow the README |
 | 4 | 🔴 High | Streamlit phones `checkip.amazonaws.com` at startup, before netguard, and the egress counter shows 0 | `.streamlit/config.toml` | Start the app with a packet capture running |
 | 5 | 🔴 High | Scanned handover log and P&ID have 0 chunks in the shipped index. The multimodal story and golden q "night shift handover" fail. | `data/index/*`, `kb.build_index(allow_vision=False)` | Corpus page: 11 docs, not 13 |
-| 6 | 🟠 High | PDF deliverable fails on a clean install | `requirements.txt` (reportlab, pypdf) | Ask for a PDF report |
+| 6 | ✅ Fixed (pass 1) | PDF deliverable fails on a clean install | `requirements.txt` (reportlab, pypdf) | Ask for a PDF report |
 | 7 | 🟠 High | Plant Watch shows false alarms ("4.5 above the 2 limit") and conflicts shows 5 duplicate identical findings. Judges will read these. | `plantwatch._rule_limit_breach`, `conflicts.check_restriction_conflicts` | Watch → Run scan |
-| 8 | 🟠 Med-High | Any audit record > 8 KB permanently breaks the chain. A long `generate_document` payload (logged in full in `agent.approval_requested` / `tool_used`) can trigger it. | `audit._last_record` (8 KB tail) | Log a 9 KB payload, then log again |
+| 8 | ✅ Fixed (pass 1) | Any audit record > 8 KB permanently breaks the chain. A long `generate_document` payload (logged in full in `agent.approval_requested` / `tool_used`) can trigger it. | `audit._last_record` (8 KB tail) | Log a 9 KB payload, then log again |
 | 9 | 🟠 Medium | `Agent.last_citations` is never reset between questions. Old sources count as "verified" and get stamped onto later documents' provenance. | `agent.py:334,383`, `app.py:334` | Ask about doc A, then doc B, then cite A |
-| 10 | 🟠 Medium | Answer cache is global. User X gets user Y's cached answer. A cached reply bypasses the agent, so the follow-up has no context and there's no audit event. | `app.py:488-495`, `core/answercache.py` | Ask the same question as two users |
+| 10 | 🟠 Medium | Answer cache is global. User X gets user Y's cached answer. A cached reply bypasses the agent, so the follow-up has no context. (Cache hits are now audited, as of pass 1.) | `app.py:488-495`, `core/answercache.py` | Ask the same question as two users |
 | 11 | 🟠 Medium | "Files produced" lists every user's generated files (and committed old ones) | `app.py:523`, `outputs.list_generated` | Log in as anyone |
 | 12 | 🟡 Medium | If the model emits several native `tool_calls`, only the first runs, but all are recorded in history, so the next turn has unanswered calls | `agent.py:443-454` | Model-dependent |
 | 13 | 🟡 Medium | Sequential VRAM loading unloads the embed model on every `chat()` call, so every search reloads nomic (thrash) | `llm.use_model` + `kb._dense` | Watch `/api/ps` during a multi-step question |
@@ -249,7 +285,7 @@ subprocesses or other processes. The README states this honestly.
 | 16 | 🟡 Low | Committed chats show up in a new admin's "Recent Chats" | `data/chats.db` | Log in as admin |
 | 18 | 🟡 Low | The Tesseract path is read from `SIH_TESSERACT_CMD` (+ Program Files guesses). The team convention should be `TESSERACT_CMD`: rename it in `config.py:87` (keep the old name as a fallback) and document it. | `config.py` | none |
 | 19 | 🟡 Low | OCR text skips boilerplate stripping (banner lines land in chunks). OCR tag noise creates false tags (`SHL-2026-08`). | `extract.extract_pdf`, `chunker.find_tags` | Rebuild with OCR |
-| 17 | 🟡 Low | `gitignore` has no leading dot, so all runtime state, DBs, the audit log and generated files are committed | `/gitignore` | `git check-ignore data/accounts.db` → not ignored |
+| 17 | ✅ Fixed (pass 1), partly | `gitignore` has no leading dot, so all runtime state, DBs, the audit log and generated files are committed | `/gitignore` | `git check-ignore data/accounts.db` → not ignored |
 
 ---
 
@@ -262,11 +298,11 @@ subprocesses or other processes. The README states this honestly.
    - No memory cap on Windows, so a memory bomb can freeze the demo laptop.
    - No OS-level network isolation in the child.
 3. **Fetcher SSRF bypass.** `urllib.request.urlopen` follows redirects automatically (HTTPRedirectHandler), so the "re-validate every hop" logic never runs: a public URL can 302 to `169.254.169.254` or `127.0.0.1:11434`. There's also a DNS-rebinding TOCTOU between `_check_host` and `urlopen`.
-4. **RBAC is cosmetic.** Operator and employee are identical. Any approved user can approve code execution and file writes. There are no per-role tool limits. Approvals are logged as `human`, not the approving user.
+4. **RBAC is cosmetic.** Operator and employee are identical. Any approved user can approve code execution and file writes. There are no per-role tool limits. (Approvals now record the approving username, as of pass 1.)
 5. **Cross-user data leakage.** Shared answer cache, shared generated-files list, and a single `GENERATED` folder served to everyone.
-6. **Auth hardening.** 6-char minimum password, no lockout or rate limit, and no audit of login success or failure.
-7. **Committed state.** `accounts.db` (bcrypt hashes + usernames), `chats.db`, the audit log and generated files are all in git because `.gitignore` is misnamed. An absolute path from the author's machine is also embedded in the historical `.pyc` files.
-8. **Audit limitations.** The log is writable by the app process. Deletion or truncation is undetectable (acknowledged in the README). There's no signing or anchoring of the head hash, and there's the 8 KB tail bug.
+6. **Auth hardening.** 6-char minimum user password and no lockout or rate limit. (Login success/failure is audited, and the admin password must be 8+ non-default characters, as of pass 1.)
+7. **Committed state.** `accounts.db` is untracked as of pass 1, but its hashes remain in history. `chats.db`, the audit log, the index and generated files are still tracked (now matched by the active `.gitignore`). An absolute path from the author's machine is also embedded in the historical `.pyc` files.
+8. **Audit limitations.** The log is writable by the app process. Deletion or truncation is undetectable (acknowledged in the README). There's no signing or anchoring of the head hash. (The 8 KB tail bug is fixed as of pass 1.)
 9. **Prompt injection.** Global-mode sources and corpus text go straight into the prompt. Mitigation is prompt wording only. The approval gate is the real backstop.
 10. **Uploads.** No size limit. Files are written with the client-supplied name into `data/uploads/`, and any uploaded doc goes into the shared KB for all users.
 
