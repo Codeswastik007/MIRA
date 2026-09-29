@@ -140,6 +140,19 @@ SECURITY_CLAIMS: list[dict] = [
         ],
     },
     {
+        "text": "Each question is routed to an installed model that can do "
+                "that kind of task and fits free memory; a model that cannot "
+                "do the task is never chosen, and every routing decision is "
+                "audited with its reason and the memory headroom.",
+        "evidence": [
+            "tests/test_router.py::"
+            "test_never_picks_a_model_that_cannot_do_the_task",
+            "tests/test_router.py::test_picks_model_that_fits_free_memory",
+            "tests/test_router.py::"
+            "test_decision_is_audited_with_candidates_and_headroom",
+        ],
+    },
+    {
         "text": "The status badges are checked live: the model must be "
                 "installed and answering, the guard installed, and every "
                 "code/file tool gated.",

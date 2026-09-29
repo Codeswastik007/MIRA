@@ -57,6 +57,7 @@ from core import (accounts, answercache, audit, chatstore, citecheck,  # noqa: E
                   conflicts, globalfetch, kb, llm, outputs, plantwatch,
                   preview, sandbox)
 from core import claims                                           # noqa: E402
+from core import hardware, registry, router, scorecard            # noqa: E402
 from core import status as badges                                # noqa: E402
 from ui import theme                                             # noqa: E402
 import agent as agent_mod                                        # noqa: E402
@@ -235,7 +236,7 @@ def _get_or_restore_agent(chat_id: str) -> agent_mod.Agent:
     ag = SS.agents.get(chat_id)
     if ag is not None:
         return ag
-    ag = agent_mod.Agent()
+    ag = agent_mod.Agent(actor=USER["username"])
     for m in chatstore.list_messages(chat_id):
         if m["role"] in ("user", "assistant"):
             ag.messages.append({"role": m["role"], "content": m["content"]})
@@ -308,7 +309,8 @@ with st.sidebar:
 
     theme.nav_section("Workspace")
     for key, label in (("chat", "Chat"), ("watch", "Watch"),
-                       ("corpus", "Corpus"), ("security", "Security")):
+                       ("corpus", "Corpus"), ("models", "Models"),
+                       ("security", "Security")):
         if st.button(label, key=f"nav_{key}", use_container_width=True,
                     type="primary" if SS.page == key else "secondary"):
             SS.page = key
@@ -374,7 +376,8 @@ def _verify_and_store_private(chat_id: str, question: str,
                               {"model": answer_event.get("model"),
                                "elapsed_s": answer_event.get("elapsed_s"),
                                "citations": list(ag.last_citations),
-                               "verification": report})
+                               "verification": report,
+                               "route": answer_event.get("route")})
         audit.log("answer.citations_verified",
                  {"chat_id": chat_id, "ok": report["ok"],
                   "counts": report["counts"]}, actor=USER["username"])
@@ -390,19 +393,21 @@ def _verify_and_store_private(chat_id: str, question: str,
         msg = (error_event.get("text") or str(error_event.get("result")))\
             if error_event else "No response was produced."
         if error_event and error_event.get("llm_unavailable"):
-            _store_search_only(chat_id, question, msg)
+            _store_search_only(chat_id, question, msg,
+                               route=error_event.get("route"))
             return
         chatstore.add_message(chat_id, "assistant", f"\u26a0 {msg}",
                               {"error": True})
 
 
-def _store_search_only(chat_id: str, question: str, reason: str) -> None:
+def _store_search_only(chat_id: str, question: str, reason: str,
+                       route: dict | None = None) -> None:
     """No chat model can answer: show the retrieved passages themselves,
     labelled as such, rather than only an error. Never cached."""
     res = agent_mod.search_only_answer(question, reason)
     chatstore.add_message(chat_id, "assistant", res["text"],
                           {"citations": res["citations"],
-                           "search_only": True})
+                           "search_only": True, "route": route})
     audit.log("answer.search_only",
               {"chat_id": chat_id, "question": question,
                "reason": reason.splitlines()[0] if reason else "",
@@ -438,8 +443,24 @@ def _trace_steps() -> list[dict]:
                              (ev.get("result") or {}).get("error", "")))})
         elif t == "answer":
             steps.append({"title": "Answer composed", "state": "ok",
-                         "ms": f"{ev.get('elapsed_s', 0)}s"})
+                         "ms": f"{ev.get('elapsed_s', 0)}s",
+                         "body": theme._esc(
+                             f"by {(ev.get('route') or {}).get('model')}")})
+        elif t == "route":
+            steps.append({"title": f"Model selected — "
+                                   f"{ev.get('task_label')}",
+                         "state": {"ok": "ok", "degraded": "wait"}.get(
+                             ev.get("status"), "err"),
+                         "body": theme._esc(ev.get("why") or "")})
     return steps
+
+
+def _route_caption(route: dict | None) -> None:
+    """The model that produced a message, and a one-line why."""
+    if route:
+        st.caption(f"🧭 {route.get('model') or 'no model'} "
+                   f"· {route.get('task_label', '')} · "
+                   f"{route.get('why', '')}")
 
 
 def page_chat() -> None:
@@ -496,6 +517,7 @@ def page_chat() -> None:
                     st.caption(f"{meta['model']} \u00b7 "
                               f"{meta.get('elapsed_s', 0)}s \u00b7 "
                               f"computed on this machine")
+                _route_caption(meta.get("route"))
 
         ag = _get_or_restore_agent(chat["id"]) if mode == "private" else None
         pending = ag.pending if ag else None
@@ -566,18 +588,14 @@ def page_chat() -> None:
                              "verification": cached.get("verification"),
                              "cached": True, "match": cached.get("match")})
                     else:
-                        try:
-                            llm.chat_model()
-                            no_model = ""
-                        except llm.LLMError as exc:
-                            no_model = str(exc)
-                        if no_model:
-                            _store_search_only(chat["id"], question, no_model)
-                        else:
-                            with st.spinner("Searching the corpus\u2026"):
-                                events = ag.ask(question)
-                            _verify_and_store_private(chat["id"], question,
-                                                      ag, events)
+                        # The agent routes the question first; if no
+                        # installed model can do it, the events say so and
+                        # the answer falls back to search-only mode.
+                        with st.spinner("Choosing a model and searching "
+                                        "the corpus\u2026"):
+                            events = ag.ask(question)
+                        _verify_and_store_private(chat["id"], question, ag,
+                                                  events)
                 else:
                     sources = chatstore.get_sources_text(chat["id"])
                     history = [{"role": m["role"], "content": m["content"]}
@@ -591,7 +609,8 @@ def page_chat() -> None:
                         {"model": result.get("model"),
                          "elapsed_s": result.get("elapsed_s"),
                          "citations": result.get("citations", []),
-                         "verification": result.get("verification")})
+                         "verification": result.get("verification"),
+                         "route": result.get("route")})
                 st.rerun()
 
         steps = _trace_steps()
@@ -828,6 +847,11 @@ def page_security() -> None:
                                 "(no vector database)")
                + theme.spec_row("Cloud AI", "NONE \u00b7 loopback Ollama only",
                                 "normal")
+               + theme.spec_row("Hardware profile",
+                                f"{hardware.detect().profile} \u00b7 "
+                                f"{hardware.detect().detail}")
+               + theme.spec_row("Model choice",
+                                "Routed per task (see Models page)")
                + theme.spec_row("Network from this process",
                                 "Refused except loopback (netguard)",
                                 BADGES["airgap"]["state"])
@@ -948,6 +972,100 @@ def page_security() -> None:
 
 
 # ---------------------------------------------------------------------------
+# PAGE: Models (hardware profile, registry, routing, scorecard)
+# ---------------------------------------------------------------------------
+def page_models() -> None:
+    st.markdown("### Models & hardware")
+    st.caption("Every request is routed to the best installed model that can "
+               "do the task and fits the memory free right now. Models are "
+               "described in config/models.yaml \u2014 adding one is an entry "
+               "there plus `ollama pull`.")
+
+    hw = hardware.detect()
+    resident = S["llm"].get("resident") or []
+    head = hardware.headroom(resident)
+    theme.tiles([
+        theme.tile(hw.profile, "Hardware profile", hw.detail, state="info"),
+        theme.tile(f"{head['ram_available_gb']:.1f} / {hw.ram_total_gb:g} GB",
+                   "RAM free / total", state="idle"),
+        theme.tile((f"{head['vram_free_gb']:.1f} / {hw.vram_total_gb:g} GB"
+                    if hw.gpu_name else "no GPU"), "VRAM free / total",
+                   hw.gpu_name or "CPU inference only", state="idle"),
+        theme.tile(str(len(resident)), "Loaded in Ollama",
+                   ", ".join(m.get("name") or "" for m in resident) or "none",
+                   state="idle"),
+    ])
+
+    st.markdown("###### Current routing")
+    rows = []
+    for task, needs_tools in (("doc_qa", True), ("summarize", True),
+                              ("extraction", True), ("calculation", True),
+                              ("code", False), ("vision", False),
+                              ("embed", False)):
+        d = router.route(task, need_tools=needs_tools, health=S["llm"],
+                         log=False)
+        rows.append({"Task": d.task_label, "Needs": ", ".join(d.requires),
+                     "Model": d.model or "\u2014", "Status": d.status,
+                     "Why": d.why})
+    st.dataframe(rows, use_container_width=True, hide_index=True)
+
+    try:
+        reg = registry.load()
+    except registry.RegistryError as exc:
+        st.error(f"Model registry problem: {exc}")
+        return
+    installed = router._installed_names(reg, S["llm"].get("models") or [])
+    st.markdown("###### Registry")
+    st.dataframe([{
+        "Model": m.tag, "Installed": installed.get(m.tag, "\u2014"),
+        "Capabilities": ", ".join(sorted(m.capabilities)),
+        "Params (B)": m.params_b, "Download (GB)": m.download_gb,
+        "RAM / VRAM (GB)": f"{m.ram_gb:g} / {m.vram_gb:g}",
+        "Runs here": router.hardware_fit(m, hw),
+        "Context": m.context, "Licence": m.license,
+        "Quality": ", ".join(f"{k} {v:g}" for k, v in m.quality.items()),
+        "Speed": m.speed,
+    } for m in reg.models], use_container_width=True, hide_index=True)
+    extra = sorted(n for n in (S["llm"].get("models") or [])
+                   if not reg.match_installed(n))
+    if extra:
+        st.warning("Installed in Ollama but not in the registry, so never "
+                   "routed to (capabilities unknown): " + ", ".join(extra)
+                   + ". Add an entry to config/models.yaml to use them.")
+
+    st.markdown("###### Recent routing decisions")
+    recent = [r for r in audit.read_all(limit=600)
+              if r.get("event") == "router.decision"][-12:]
+    if not recent:
+        st.caption("No routing decisions recorded yet.")
+    else:
+        st.dataframe([{
+            "Time": r.get("ts"), "By": r.get("actor"),
+            "Task": (r.get("payload") or {}).get("task"),
+            "Model": (r.get("payload") or {}).get("model") or "\u2014",
+            "Status": (r.get("payload") or {}).get("status"),
+            "Reason": (r.get("payload") or {}).get("reason"),
+        } for r in reversed(recent)], use_container_width=True,
+            hide_index=True)
+
+    st.markdown("###### Scorecard")
+    card = scorecard.load_latest()
+    if not card:
+        st.caption("No scorecard yet. Run `python scripts/eval_router.py` to "
+                   "measure every installed model (and the router) on the "
+                   "task suite.")
+        return
+    st.caption(f"Run {card.get('generated_at')} on {card.get('hardware', {}).get('detail', '?')} "
+               f"\u00b7 {card.get('suite', {}).get('total', '?')} tasks "
+               f"\u00b7 Ollama {card.get('ollama_version', '?')}")
+    st.dataframe(scorecard.summary_rows(card), use_container_width=True,
+                 hide_index=True)
+    with st.expander("Models and digests in this scorecard"):
+        st.dataframe(card.get("models") or [], use_container_width=True,
+                     hide_index=True)
+
+
+# ---------------------------------------------------------------------------
 # PAGE: Admin
 # ---------------------------------------------------------------------------
 def page_admin() -> None:
@@ -1061,7 +1179,7 @@ def page_admin() -> None:
 # ---------------------------------------------------------------------------
 {
     "chat": page_chat, "watch": page_watch, "corpus": page_corpus,
-    "security": page_security, "admin": page_admin,
+    "security": page_security, "admin": page_admin, "models": page_models,
 }.get(SS.page, page_chat)()
 
 

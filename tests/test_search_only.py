@@ -46,11 +46,11 @@ def _no_model(*_a, **_k):
 
 @pytest.mark.parametrize("where", ["precheck", "mid_answer"])
 def test_app_falls_back_to_search_only(app, repo_kb, audit_file, monkeypatch,
-                                       where):
-    if where == "precheck":
-        monkeypatch.setattr(llm, "chat_model", _no_model)
-    else:   # model resolves, then the chat call fails (Ollama died mid-way)
-        monkeypatch.setattr(llm, "chat_model", lambda: "qwen2.5:7b-instruct")
+                                       fake_models, where):
+    if where == "precheck":    # the router finds no chat model at all
+        fake_models(["nomic-embed-text:latest"])
+    else:   # a model is routed to, then the chat call fails mid-way
+        fake_models(["qwen2.5:7b-instruct", "nomic-embed-text:latest"])
         monkeypatch.setattr(llm, "chat", _no_model)
     sign_in(app)
     app.chat_input[0].set_value("What is the alert limit for P-2104B?").run()

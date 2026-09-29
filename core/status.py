@@ -20,31 +20,32 @@ import config
 
 
 def model_badge(health: dict, ping=None) -> dict:
-    """Green: Ollama is up, a configured chat model is installed and Ollama
-    answers a ping for it. Amber: Ollama is up but no configured chat model
-    is installed (or it does not answer). Red: Ollama is unreachable."""
-    from core import llm
+    """The model the router would use for document Q&A right now.
+    Green: Ollama is up, the router found an installed, tool-capable chat
+    model that fits free memory, and Ollama answers a ping for it.
+    Amber: Ollama is up but no such model is installed, it does not answer,
+    or it only fits by squeezing memory ("degraded").
+    Red: Ollama is unreachable."""
+    from core import llm, router
     ping = ping or llm.ping_model
     if not health.get("reachable"):
-        return {"label": f"{config.CHAT_MODEL} · Ollama down",
+        return {"label": "chat model · Ollama down",
                 "state": "alarm",
                 "detail": health.get("error") or "Ollama is not reachable."}
-    model = llm.pick_model(config.CHAT_MODEL, config.CHAT_MODEL_FALLBACKS,
-                           health.get("models", []))
-    if not model:
-        return {"label": f"{config.CHAT_MODEL} · not installed",
-                "state": "caution",
-                "detail": f"Ollama is running but none of "
-                          f"{[config.CHAT_MODEL, *config.CHAT_MODEL_FALLBACKS]}"
-                          f" is pulled."}
-    p = ping(model)
+    d = router.route("doc_qa", need_tools=True, health=health, log=False)
+    if not d.model:
+        return {"label": "chat model · not installed",
+                "state": "caution", "detail": d.why, "route": d.brief()}
+    p = ping(d.model)
     if not p.get("ok"):
-        return {"label": f"{model} · not answering", "state": "caution",
+        return {"label": f"{d.model} · not answering", "state": "caution",
                 "detail": f"Installed, but Ollama did not answer a ping for "
-                          f"it ({p.get('detail')})."}
-    return {"label": model, "state": "normal",
-            "detail": "Installed and answering on "
-                      f"{config.OLLAMA_HOST}."}
+                          f"it ({p.get('detail')}).", "route": d.brief()}
+    if d.status == "degraded":
+        return {"label": f"{d.model} · memory-tight", "state": "caution",
+                "detail": d.why, "route": d.brief()}
+    return {"label": d.model, "state": "normal", "detail": d.why,
+            "route": d.brief()}
 
 
 def airgap_badge() -> dict:

@@ -75,7 +75,9 @@ def test_non_loopback_ollama_host_is_refused():
         state["checks"][0]["detail"]
 
 
-def test_global_answer_never_sees_private_corpus(repo_kb, monkeypatch):
+def test_global_answer_never_sees_private_corpus(repo_kb, monkeypatch,
+                                                 fake_models):
+    fake_models(["qwen2.5:7b-instruct"])
     globalfetch.set_enabled(True, user={"username": "admin",
                                         "role": "admin"})
     seen = []
@@ -115,7 +117,9 @@ def test_fabricated_citation_is_flagged():
     assert "[SOP-CDU2-014, page 1]" in marked       # a real one is untouched
 
 
-def test_gated_tool_does_not_run_before_approval(monkeypatch, audit_file):
+def test_gated_tool_does_not_run_before_approval(monkeypatch, audit_file,
+                                                 fake_models):
+    fake_models(["qwen2.5:7b-instruct"])
     from core import sandbox
     runs = []
     monkeypatch.setattr(sandbox, "run", lambda code, data=None, **k:
@@ -137,7 +141,7 @@ def test_gated_tool_does_not_run_before_approval(monkeypatch, audit_file):
 
     ag = agent_mod.Agent()
     events = ag.ask("What is 1 + 1?")
-    assert [e["type"] for e in events] == ["approval_required"]
+    assert [e["type"] for e in events] == ["route", "approval_required"]
     assert ag.pending and ag.pending["name"] == "run_python_calculation"
     assert runs == []                               # nothing ran yet
 

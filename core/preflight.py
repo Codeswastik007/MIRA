@@ -94,15 +94,18 @@ def check_ollama() -> dict:
     h = llm.health()
     if not h.get("reachable"):
         return _r("Ollama", WARN, f"not reachable at {config.OLLAMA_HOST}")
-    chat = llm.pick_model(config.CHAT_MODEL, config.CHAT_MODEL_FALLBACKS,
-                          h.get("models", []))
-    embed = llm.pick_model(config.EMBED_MODEL, [], h.get("models", []))
-    missing = [n for n, m in (("chat", chat), ("embedding", embed)) if not m]
+    from core import router
+    routes = {t: router.route(t, need_tools=t in ("doc_qa", "calculation"),
+                              health=h, log=False)
+              for t in ("doc_qa", "code", "calculation", "vision", "embed")}
+    missing = {t: d for t, d in routes.items() if not d.model}
+    have = ", ".join(f"{t}={d.model}" for t, d in routes.items() if d.model)
     if missing:
-        return _r("Ollama", WARN,
-                  f"running, but no {' or '.join(missing)} model pulled "
-                  f"(have: {', '.join(h.get('models', [])) or 'none'})")
-    return _r("Ollama", OK, f"chat={chat}, embed={embed}")
+        hints = "; ".join(f"{t}: {d.suggestion or 'no suitable model'}"
+                          for t, d in missing.items())
+        return _r("Models", WARN, f"routable: {have or 'none'}. Missing - "
+                                  f"{hints}")
+    return _r("Models", OK, have)
 
 
 def check_airgap() -> dict:

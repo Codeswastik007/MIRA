@@ -1,0 +1,76 @@
+{
+  "note": "Router scorecard tasks (scripts/eval_router.py). Code tasks: the model sees only 'prompt'; 'hidden_tests' run afterwards in the sandbox and must all pass. Extraction tasks: the model must return JSON; a task passes when every expected field value appears (case/space-insensitive) in the model's value for that field. The 15 document Q&A tasks are data/eval/golden_questions.json.",
+  "code": [
+    {
+      "id": "code_vibration_zone",
+      "function": "vibration_zone",
+      "prompt": "Write a Python function vibration_zone(reading, alert, trip) that returns the string 'trip' if reading is at or above trip, 'alert' if it is at or above alert (but below trip), and 'normal' otherwise. All arguments are floats.",
+      "hidden_tests": "assert vibration_zone(3.9, 7.1, 11.0) == 'normal'\nassert vibration_zone(7.1, 7.1, 11.0) == 'alert'\nassert vibration_zone(7.09, 7.1, 11.0) == 'normal'\nassert vibration_zone(9.6, 7.1, 11.0) == 'alert'\nassert vibration_zone(11.0, 7.1, 11.0) == 'trip'\nassert vibration_zone(15.2, 7.1, 11.0) == 'trip'"
+    },
+    {
+      "id": "code_trend_slope",
+      "function": "trend_slope",
+      "prompt": "Write a Python function trend_slope(values) that returns the least-squares linear slope of the values against their index positions 0, 1, 2, ... as a float. Return 0.0 for fewer than two values. Do not use numpy.",
+      "hidden_tests": "assert abs(trend_slope([3.9, 4.0, 4.1, 4.6, 5.2, 6.4, 7.8, 9.6]) - 0.790476) < 1e-4\nassert trend_slope([5.0]) == 0.0\nassert trend_slope([]) == 0.0\nassert abs(trend_slope([1, 2, 3, 4]) - 1.0) < 1e-9\nassert abs(trend_slope([4, 4, 4])) < 1e-12"
+    },
+    {
+      "id": "code_days_overdue",
+      "function": "days_overdue",
+      "prompt": "Write a Python function days_overdue(due, today) where both arguments are dates as 'YYYY-MM-DD' strings. Return how many whole days today is after due, or 0 if it is not after due.",
+      "hidden_tests": "assert days_overdue('2026-06-30', '2026-09-29') == 91\nassert days_overdue('2026-09-29', '2026-09-29') == 0\nassert days_overdue('2026-12-01', '2026-09-29') == 0\nassert days_overdue('2024-02-28', '2024-03-01') == 2"
+    },
+    {
+      "id": "code_mm_to_in",
+      "function": "mm_s_to_in_s",
+      "prompt": "Write a Python function mm_s_to_in_s(v) that converts a vibration velocity from mm/s to inches per second and returns it rounded to 4 decimal places.",
+      "hidden_tests": "assert mm_s_to_in_s(25.4) == 1.0\nassert mm_s_to_in_s(7.1) == 0.2795\nassert mm_s_to_in_s(0) == 0.0\nassert mm_s_to_in_s(11.0) == 0.4331"
+    },
+    {
+      "id": "code_parse_tag",
+      "function": "parse_tag",
+      "prompt": "Write a Python function parse_tag(tag) for plant equipment tags like 'P-2104B': a 1-3 letter prefix, a hyphen, 3-5 digits, and an optional single trailing letter. Return a dict {'prefix': ..., 'number': ..., 'suffix': ...} (suffix is '' when absent), or None if the tag does not match. Match the whole string, case-sensitive.",
+      "hidden_tests": "assert parse_tag('P-2104B') == {'prefix': 'P', 'number': '2104', 'suffix': 'B'}\nassert parse_tag('PSV-2141') == {'prefix': 'PSV', 'number': '2141', 'suffix': ''}\nassert parse_tag('C-2101') == {'prefix': 'C', 'number': '2101', 'suffix': ''}\nassert parse_tag('p-2104b') is None\nassert parse_tag('P2104B') is None\nassert parse_tag('P-2104BB') is None"
+    },
+    {
+      "id": "code_moving_average",
+      "function": "moving_average",
+      "prompt": "Write a Python function moving_average(values, window) that returns a list of the simple moving averages over each consecutive window of `window` values (so the result has len(values) - window + 1 items). Return [] if window is larger than len(values) or window < 1.",
+      "hidden_tests": "r = moving_average([3.9, 4.0, 4.1, 4.6], 2)\nassert len(r) == 3 and all(abs(a - b) < 1e-9 for a, b in zip(r, [3.95, 4.05, 4.35]))\nassert moving_average([1, 2, 3], 3) == [2.0]\nassert moving_average([1, 2], 3) == []\nassert moving_average([1, 2, 3], 0) == []"
+    }
+  ],
+  "extraction": [
+    {
+      "id": "extract_pid_image",
+      "task": "vision",
+      "source": "PID-CDU2-003_Column_Bottoms_Schematic.png",
+      "input": "image",
+      "prompt": "This is an engineering drawing. Read its title block and legend and return ONLY a JSON object with these keys: drawing_number, revision, drawing_date, approved_by, relief_valve_tag.",
+      "expected": {"drawing_number": "PID-CDU2-003", "revision": "3", "drawing_date": "2026-04-12", "approved_by": "S. Pai", "relief_valve_tag": "PSV-2141"}
+    },
+    {
+      "id": "extract_shl_image",
+      "task": "vision",
+      "source": "SHL-2026-08-27_Shift_Handover_SCANNED.pdf",
+      "input": "image",
+      "page": 1,
+      "prompt": "This is a scanned shift handover log. Return ONLY a JSON object with these keys: log_date, outgoing_shift_in_charge, incoming_shift_in_charge, pump_with_high_vibration, vibration_reading_mm_s.",
+      "expected": {"log_date": "2026-08-27", "outgoing_shift_in_charge": "Kulkarni", "incoming_shift_in_charge": "Prabhu", "pump_with_high_vibration": "P-2104B", "vibration_reading_mm_s": "9.4"}
+    },
+    {
+      "id": "extract_shl_ocr",
+      "task": "extraction",
+      "source": "SHL-2026-08-27_Shift_Handover_SCANNED.pdf",
+      "input": "ocr_text",
+      "prompt": "Below is the OCR text of a scanned shift handover log. OCR errors are possible. Return ONLY a JSON object with these keys: log_date, outgoing_shift_in_charge, incoming_shift_in_charge, pump_with_high_vibration, vibration_reading_mm_s, seal_support_plan.",
+      "expected": {"log_date": "2026-08-27", "outgoing_shift_in_charge": "Kulkarni", "incoming_shift_in_charge": "Prabhu", "pump_with_high_vibration": "P-2104B", "vibration_reading_mm_s": "9.4", "seal_support_plan": "52"}
+    },
+    {
+      "id": "extract_pid_ocr",
+      "task": "extraction",
+      "source": "PID-CDU2-003_Column_Bottoms_Schematic.png",
+      "input": "ocr_text",
+      "prompt": "Below is the OCR text of an engineering drawing's title block and legend. OCR errors are possible. Return ONLY a JSON object with these keys: drawing_number, revision, drawing_date, approved_by.",
+      "expected": {"drawing_number": "PID-CDU2-003", "revision": "3", "drawing_date": "2026-04-12", "approved_by": "Pai"}
+    }
+  ]
+}

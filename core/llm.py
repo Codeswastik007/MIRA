@@ -103,7 +103,8 @@ def health() -> dict:
              "size_gb": round(m.get("size", 0) / 1e9, 2),
              "family": (m.get("details") or {}).get("family"),
              "params": (m.get("details") or {}).get("parameter_size"),
-             "quant": (m.get("details") or {}).get("quantization_level")}
+             "quant": (m.get("details") or {}).get("quantization_level"),
+             "digest": m.get("digest")}
             for m in tags.get("models", [])
         ]
     except LLMError as exc:
@@ -118,6 +119,7 @@ def health() -> dict:
         out["resident"] = [
             {"name": m.get("name"),
              "vram_gb": round(m.get("size_vram", 0) / 1e9, 2),
+             "size_gb": round(m.get("size", 0) / 1e9, 2),
              "until": m.get("expires_at")}
             for m in ps.get("models", [])
         ]
@@ -180,23 +182,27 @@ def ping_model(model: str) -> dict:
     return {"ok": ok, "detail": detail, "cached": False}
 
 
-def chat_model() -> str:
-    m = resolve_model(config.CHAT_MODEL, config.CHAT_MODEL_FALLBACKS)
-    if not m:
-        raise LLMError(
-            f"None of the chat models are pulled. Run:\n"
-            f"    ollama pull {config.CHAT_MODEL}\n"
-            f"Models currently available: {available_models() or 'none'}"
-        )
-    return m
+# The three helpers below used to resolve fixed roles from config fallback
+# lists. They now ask the router (core/router.py), which chooses from the
+# model registry by capability, installation and free memory. They are
+# status probes (not audited); callers that act on a model route with
+# logging themselves (agent.py, globalfetch.py, describe_image, kb).
+def chat_model(task: str = "doc_qa", need_tools: bool = True) -> str:
+    from core import router
+    d = router.route(task, need_tools=need_tools, log=False)
+    if not d.model:
+        raise LLMError(d.why)
+    return d.model
 
 
 def vision_model() -> str | None:
-    return resolve_model(config.VISION_MODEL, config.VISION_MODEL_FALLBACKS)
+    from core import router
+    return router.route("vision", log=False).model
 
 
 def embed_model() -> str | None:
-    return resolve_model(config.EMBED_MODEL, [])
+    from core import router
+    return router.route("embed", log=False).model
 
 
 def pull_model(name: str, progress=None) -> bool:
@@ -492,12 +498,14 @@ def describe_image(image_path: str | Path, prompt: str | None = None,
     """
     import base64
 
-    model = model or vision_model()
+    route = None
     if not model:
-        return {"ok": False,
-                "text": "",
-                "error": f"No vision model available. Run:  ollama pull "
-                         f"{config.VISION_MODEL}"}
+        from core import router
+        d = router.route("vision", actor="vision")      # audited decision
+        model, route = d.model, d.brief()
+        if not model:
+            return {"ok": False, "text": "", "route": route,
+                    "error": d.why}
     p = Path(image_path)
     if not p.exists():
         return {"ok": False, "text": "", "error": f"No such image: {p}"}
@@ -521,9 +529,10 @@ def describe_image(image_path: str | Path, prompt: str | None = None,
         })
         text = ((data.get("message") or {}).get("content") or "").strip()
         return {"ok": True, "text": text, "model": model,
-                "error": None}
+                "error": None, "route": route}
     except LLMError as exc:
-        return {"ok": False, "text": "", "model": model, "error": str(exc)}
+        return {"ok": False, "text": "", "model": model, "error": str(exc),
+                "route": route}
     finally:
         if free_vram_after:
             unload(model)

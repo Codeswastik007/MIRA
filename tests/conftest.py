@@ -116,3 +116,59 @@ def _isolated_settings(tmp_path, monkeypatch):
     """Runtime settings (e.g. Global mode) never leak between tests."""
     from core import settings
     monkeypatch.setattr(settings, "_path", lambda: tmp_path / "settings.json")
+
+
+@pytest.fixture
+def fake_models(monkeypatch):
+    """Mock Ollama + hardware for routing tests. Call it to set the scene:
+
+        fake_models(["qwen2.5:7b-instruct"], vram_free=5.9, ram_free=10)
+
+    Patches llm.health / ping_model, router's Ollama state and
+    hardware.detect / headroom, so nothing touches a real model or GPU."""
+    from core import hardware, llm, router
+
+    def apply(installed=(), *, resident=(), ram_total=16.0, ram_free=10.0,
+              gpu=True, vram_total=6.0, vram_free=5.9, reachable=True,
+              ping_ok=True):
+        vram_total = vram_total if gpu else 0.0
+        hw = hardware.Hardware(
+            ram_total_gb=ram_total, cpu_threads=8,
+            gpu_name="Test GPU" if gpu else None, vram_total_gb=vram_total,
+            profile=hardware.choose_profile(ram_total, vram_total, gpu),
+            detail=f"{ram_total} GB RAM, test hardware")
+        res = [{"name": n, "vram_gb": v, "size_gb": s}
+               for (n, v, s) in resident]
+        health = {"reachable": reachable, "host": "http://127.0.0.1:11434",
+                  "models": sorted(installed) if reachable else [],
+                  "resident": res if reachable else [],
+                  "version": "test", "vram_in_use_gb": 0,
+                  "model_details": [{"name": n, "size_gb": 1.0,
+                                     "digest": f"sha256:{i:064d}"}
+                                    for i, n in enumerate(sorted(installed))],
+                  "error": None if reachable else "refused"}
+
+        def headroom(resident=None):
+            resident = resident or []
+            return {"ram_available_gb": ram_free, "ram_total_gb": ram_total,
+                    "vram_free_gb": vram_free if gpu else 0.0,
+                    "vram_total_gb": vram_total,
+                    "ollama_resident": [m.get("name") for m in resident],
+                    "ollama_held_ram_gb": round(sum(
+                        max(0.0, (m.get("size_gb") or 0)
+                            - (m.get("vram_gb") or 0)) for m in resident), 2),
+                    "ollama_held_vram_gb": round(sum(
+                        m.get("vram_gb") or 0 for m in resident), 2),
+                    "reserve_ram_gb": 2.0, "reserve_vram_gb": 0.4,
+                    "sequential_loading": True}
+
+        monkeypatch.setattr(hardware, "detect", lambda: hw)
+        monkeypatch.setattr(hardware, "headroom", headroom)
+        monkeypatch.setattr(llm, "health", lambda: health)
+        monkeypatch.setattr(llm, "ping_model",
+                            lambda m: {"ok": ping_ok, "detail": "test"})
+        router.invalidate_cache()
+        return hw
+
+    yield apply
+    router.invalidate_cache()

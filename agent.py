@@ -333,7 +333,8 @@ class Agent:
     st.session_state - do not build a new one per message, or history and
     the approval gate both break."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, force_model: str | None = None,
+                 actor: str = "agent") -> None:
         self.messages: list[dict] = [
             {"role": "system", "content": _system_prompt()}
         ]
@@ -341,6 +342,12 @@ class Agent:
         self.last_question: str = ""
         self.pending: dict | None = None   # a tool call awaiting a human click
         self.step_count = 0
+        # The router's decision for the current question (core/router.py).
+        # force_model pins one registry model (used by scripts/eval_router.py);
+        # the router still refuses it if it cannot do the task.
+        self.decision = None
+        self.force_model = force_model
+        self.actor = actor
 
         # Bound per-instance so each tool can reach self.last_citations /
         # self.last_question without any module-level global state.
@@ -386,10 +393,38 @@ class Agent:
     def ask(self, question: str) -> list[dict]:
         """Start answering a new question. Returns a list of events; see
         _advance() for the shapes."""
+        from core import router
         self.last_question = question
         self.messages.append({"role": "user", "content": question})
         self.step_count = 0
-        return self._advance()
+        # Route once per question: classify the task, pick the model. Every
+        # step of this question uses it, and every event carries it.
+        cls = router.classify(
+            question, tiebreak=router.llm_tiebreak
+            if config.ROUTER_LLM_TIEBREAK else None)
+        self.decision = router.route(cls.task, need_tools=True,
+                                     classification=cls,
+                                     force=self.force_model, actor=self.actor)
+        route = self.decision.brief()
+        events: list[dict] = [{"type": "route", **route}]
+        if not self.decision.model:
+            events.append({"type": "error", "text": self.decision.why,
+                           "llm_unavailable": True, "route": route})
+            return events
+        return events + self._advance()
+
+    def _model(self) -> str:
+        if self.decision is None or not self.decision.model:
+            from core import router
+            self.decision = router.route("doc_qa", need_tools=True,
+                                         force=self.force_model,
+                                         actor=self.actor)
+            if not self.decision.model:
+                raise llm.LLMError(self.decision.why)
+        return self.decision.model
+
+    def _route(self) -> dict | None:
+        return self.decision.brief() if self.decision else None
 
     def approve(self, actor: str) -> list[dict]:
         """`actor` (the signed-in username) clicked Approve on the pending
@@ -426,7 +461,7 @@ class Agent:
         return events
 
     def reset(self) -> None:
-        self.__init__()
+        self.__init__(force_model=self.force_model, actor=self.actor)
 
     # -- the loop --------------------------------------------------------
     def _advance(self) -> list[dict]:
@@ -437,10 +472,12 @@ class Agent:
         while self.step_count < config.MAX_AGENT_STEPS:
             self.step_count += 1
             try:
-                reply = llm.chat(self.messages, tools=self.tool_schemas())
+                reply = llm.chat(self.messages, model=self._model(),
+                                 tools=self.tool_schemas())
             except llm.LLMError as exc:
                 events.append({"type": "error", "text": str(exc),
-                               "llm_unavailable": True})
+                               "llm_unavailable": True,
+                               "route": self._route()})
                 return events
 
             calls = llm.normalise_tool_calls(reply)
@@ -456,6 +493,7 @@ class Agent:
                 events.append({
                     "type": "answer", "text": reply["content"],
                     "model": reply["model"], "elapsed_s": reply["elapsed_s"],
+                    "route": self._route(),
                 })
                 return events
 
@@ -484,7 +522,8 @@ class Agent:
 
             result = self._invoke(name, tool, arguments)
             events.append({"type": "tool_result", "name": name,
-                          "arguments": arguments, "result": result})
+                          "arguments": arguments, "result": result,
+                          "route": self._route()})
 
         events.append({
             "type": "error",
@@ -576,7 +615,7 @@ class Agent:
             kwargs["image_paths"] = args["image_paths"]
         rec = maker(title, content,
                    question=args.get("question") or self.last_question,
-                   citations=self.last_citations, model=llm.chat_model(),
+                   citations=self.last_citations, model=self._model(),
                    **kwargs)
         return {"ok": rec["ok"], "path": rec["path"],
                 "filename": rec["filename"], "size_kb": rec["size_kb"]}
@@ -589,7 +628,7 @@ class Agent:
                              "a list of lists with the header first)"}
         rec = outputs.make_xlsx(
             title, table, question=self.last_question,
-            citations=self.last_citations, model=llm.chat_model(),
+            citations=self.last_citations, model=self._model(),
             chart=args.get("chart"), notes=str(args.get("notes") or ""))
         return {"ok": rec["ok"], "path": rec["path"],
                 "filename": rec["filename"], "size_kb": rec["size_kb"]}

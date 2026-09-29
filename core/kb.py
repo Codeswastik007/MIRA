@@ -250,16 +250,23 @@ def build_index(paths: Iterable[Path] | None = None, *,
     # ---- vectors -----------------------------------------------------------
     vectors: np.ndarray | None = None
     embed_error = None
+    embed_used: str | None = None
     if embed and all_chunks:
         try:
-            from core import llm
+            from core import llm, router
+            # The router picks the embedding model; the index remembers it,
+            # because queries MUST be embedded with the same model.
+            decision = router.route("embed", actor="kb")
+            if not decision.model:
+                raise llm.LLMError(decision.why)
+            embed_used = decision.model
             if progress:
                 progress("Embedding chunks (this is the slow part)", 0.6)
             texts = [c["text"] for c in all_chunks]
             vecs: list[list[float]] = []
             batch = 16
             for s in range(0, len(texts), batch):
-                vecs.extend(llm.embed(texts[s:s + batch]))
+                vecs.extend(llm.embed(texts[s:s + batch], model=embed_used))
                 if progress:
                     progress(f"Embedding {min(s + batch, len(texts))}/"
                              f"{len(texts)} chunks",
@@ -290,7 +297,7 @@ def build_index(paths: Iterable[Path] | None = None, *,
         "chunks": len(all_chunks),
         "embedded": vectors is not None,
         "embed_error": embed_error,
-        "embed_model": config.EMBED_MODEL if vectors is not None else None,
+        "embed_model": embed_used if vectors is not None else None,
         "vector_dim": int(vectors.shape[1]) if vectors is not None else 0,
         "elapsed_s": round(time.time() - t0, 1),
         "chunk_stats": chunker.stats(all_chunks),
@@ -427,7 +434,10 @@ def _dense(query: str, top_k: int) -> list[tuple[int, float]]:
         return []
     try:
         from core import llm
-        q = np.array(llm.embed_one(query), dtype=np.float32)
+        # Same model that built the index, or no dense leg at all: vectors
+        # from two different embedding models are not comparable.
+        model = _META.get("embed_model") or config.EMBED_MODEL
+        q = np.array(llm.embed_one(query, model=model), dtype=np.float32)
     except Exception:  # noqa: BLE001
         return []
     q /= max(float(np.linalg.norm(q)), 1e-8)

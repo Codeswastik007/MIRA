@@ -15,7 +15,7 @@ existing `SIH_TESSERACT_CMD` env var).
 4. ✅ ~~**Fresh clone can't log in**~~, fixed in pass 1
 5. ✅ ~~**Streamlit phones `checkip.amazonaws.com` at startup**~~, fixed in pass 2 (launcher + config)
 6. ✅ ~~**PDF output fails**~~, fixed in pass 1
-7. **R2 (multi-model router) doesn't exist.** Not scheduled yet. **This is now the biggest gap against the problem statement.**
+7. ✅ ~~**R2 (multi-model router) doesn't exist.**~~ Built in pass 3 (registry + hardware profile + router + scorecard).
 8. **No chat model has been run end to end yet.** Everything above is verified without an LLM (search-only mode now covers that case).
 
 ---
@@ -68,7 +68,7 @@ Before pass 1 the same checkout dropped INC-2026-0042 and scored 11/15. Remainin
 | 13 .gitignore | Covers `data/*.db` (+ wal/shm/journal), `data/*.bak`, `data/logs/`, `data/index/`, `data/generated/`, `data/uploads/`, `data/sandbox/`, `data/settings.json`, `data/_reset_backups/`. The corpus and eval set stay tracked. | `test_repo_hygiene.py` (+2) |
 | 14 demo_reset | New `scripts/demo_reset.py`: refuses without a real `ADMIN_PASSWORD`; moves (never deletes) runtime data to `data/_reset_backups/<ts>/`; rebuilds the index from `data/documents` and fails loudly on any file; requires the scanned docs to OCR; seeds admin; starts a fresh audit chain; prints READY / NOT READY (exit 0/1). If a DB is locked (app still running) it rolls back and exits 4. | `test_demo_reset.py` (6), including a corrupt PDF → NOT READY and a locked DB → full rollback |
 
-**Test suite: 243 passed** (was 68 after pass 1), ~2 min 20 s, no LLM needed.
+**Test suite after pass 2: 243 passed** (was 68 after pass 1), ~2 min 20 s, no LLM needed.
 
 **Golden retrieval eval** (`scripts/eval_retrieval.py`, fresh index with OCR + nomic embeddings): **13/15** all required docs, **15/15** at least one, **28/29** facts in context, search median 0.03 s. This is unchanged from pass 1; no retrieval code changed.
 
@@ -86,8 +86,36 @@ Before pass 1 the same checkout dropped INC-2026-0042 and scored 11/15. Remainin
 git rm -r --cached data/chats.db data/generated data/index data/logs
 ```
 
-### Still open after pass 2
-- **R2 router:** there is no per-task model routing or model registry.
+### Pass 3 (uncommitted working tree): multi-model router (R2)
+
+| Piece | What it is | Tests |
+|---|---|---|
+| Registry | `config/models.yaml`: 16 models. For each one: Ollama tag + aliases, capabilities (`chat reasoning code vision embed tools`), params, download size, approximate RAM/VRAM, context, licence, and tunable per-capability quality plus speed scores. It is seeded with the three old fixed roles (and their order as `preferences`), plus code models (qwen2.5-coder 7b/3b/1.5b), small chat models, better vision models (qwen2.5vl, granite3.2-vision) and a second embedder. `core/registry.py` validates it strictly (entry + field in every error) and reloads when the file changes. `SIH_MODEL_REGISTRY` overrides the path. | `test_registry.py` (21), including **`test_adding_a_model_is_one_entry_and_no_code`**: a new YAML entry plus a (mocked) pull, and the router uses it. |
+| Hardware profile | `core/hardware.py`: psutil RAM and CPU threads; `nvidia-smi` GPU/VRAM (it also looks in System32 when it's not on PATH). Profiles: `laptop-cpu`, `laptop-gpu`, `workstation`, each weighting quality vs speed differently. Live headroom (free RAM/VRAM, and what Ollama holds per `/api/ps`) is re-read on every decision. Shown on the Security page and the new **Models** page. | `test_hardware.py` (16): nvidia-smi parsing and failures, profile table, psutil mocked |
+| Router | `core/router.py`. **The classifier is deterministic rules**, over document Q&A, summarisation/drafting, code, calculation, extraction and vision. An **optional small-LLM tiebreak** (`SIH_ROUTER_LLM_TIEBREAK=1`, `qwen2.5:1.5b-instruct`) is consulted only when rules tie, and only among the tied tasks. A question *about* a drawing with no image attached is document Q&A over its indexed text; vision is chosen only for an actual image. **Model choice:** registry models are filtered by capability (the agent adds `tools`), installation and whether they fit current RAM/VRAM (minus a reserve, plus memory that sequential loading will reclaim). They are then scored by quality × profile weight + speed × placement, + preference/resident bonuses. **Fallback:** eligible → capable-but-tight ("degraded", said so) → "unavailable" with an `ollama pull` suggestion that fits this hardware. **It never picks an incapable model, and never uses one that's installed but unregistered.** Status probes aren't audited; real decisions are. | `test_router.py` (35) |
+| Decision record | Each real decision is written to the audit chain as `router.decision`: task, classification (scores, method), requirements, every candidate with why it was rejected, the chosen model, status, reason, profile and headroom. The UI shows a 🧭 caption under every answer ("model · task · why"), a "Model selected" step in the trace, the masthead badge (the router's live doc-Q&A pick; amber if memory-tight), and a recent-decisions table on the Models page. | `test_router.py::test_decision_is_audited_with_candidates_and_headroom`, `test_router_ui.py` (3) |
+| Wiring | `agent.Agent` routes once per question (optionally `force_model`), and every event carries the route. `globalfetch.answer`, `llm.describe_image`, `kb.build_index` (the embedder is recorded in the index; **queries reuse that same model**) and `llm.chat_model()/vision_model()/embed_model()` all go through the router. `preflight`/`demo_reset` report per-task routability with suggestions. The old `CHAT_MODEL`/`VISION_MODEL`/`EMBED_MODEL` (and `SIH_*_MODEL`) remain as **preference pins**. | existing suites, updated to use a `fake_models` fixture |
+| Scorecard | `scripts/eval_router.py`. The suite is 15 golden doc-Q&A questions (answer must contain the facts *and* the agent must retrieve the docs), 6 code tasks with **hidden unit tests** run in the sandbox (`data/eval/router_tasks.json`; a test proves every hidden test accepts a reference solution and rejects a wrong one), 2 OCR-text extraction tasks and 2 image (vision) extraction tasks with expected fields. It runs in **routed** mode and **forced:<model>** mode for every registry model. It records pass rate (overall and per category), median latency, and peak model memory sampled from `/api/ps`, with tags and digests. Not installed → "not run"; incapable → "n/a" (never a failure). Output goes to `data/scorecards/` (ignored); the **Scorecard** section on the Models page shows `latest.json`. | `test_eval_router.py` (21), a full mocked run |
+
+**Test suite: 342 passed** (was 243), ~3 min, still no LLM needed (Ollama and hardware mocked in the router tests).
+**Retrieval eval:** unchanged, 13/15 · 15/15 · 28/29.
+**Real scorecard run on this machine:** every mode is "not run" (only `nomic-embed-text` is installed), with the exact `ollama pull` for each. That's correct behaviour, but there are no quality numbers yet.
+
+**This machine:**
+- 15.7 GB RAM, i5-13450HX (16 threads), RTX 3050 Laptop GPU with 6 GB VRAM. Profile: **laptop-gpu**.
+- At the time of the check only **1.4 GB RAM was free** (5.7 GB VRAM free), so other running apps are using most of the RAM.
+- The router would therefore mark even a GPU-sized 7B model "memory-tight" right now, because a partial CPU spill has no room.
+
+### Still open after pass 3
+- **No real models yet:**
+  - pull the recommended models, then run `scripts/eval_router.py` for the first real scorecard;
+  - the registry's quality/speed/memory numbers are estimates until it's run;
+  - the VRAM figures should be checked against `ollama ps` on this GPU.
+- **Router limits:**
+  - one model per question (not per step), and no mid-question re-routing if memory changes;
+  - the classifier is keyword rules (its misses are visible in the audit record);
+  - the LLM tiebreak is untested against a real small model.
+- **Embedding changes need a reindex:** if the router would now pick a different embedder than the index was built with, queries keep using the index's model. Rebuild to switch.
 - **No LLM run yet:**
   - agent answers, native tool calling, answer-level golden eval, approval flow with a real model, Global answer quality;
   - vision on the P&ID with a configured fallback model (OCR alone recovers 2 tags);
@@ -288,7 +316,7 @@ subprocesses or other processes. The README states this honestly.
 | # | Requirement (SIH26117) | File(s) | Status | How to demo today |
 |---|---|---|---|---|
 | R1 | Air-gapped, local open-weight models | `config.py`, `core/llm.py`, `core/netguard.py` | **Mostly done.** Models are local via Ollama. The Streamlit startup leak is fixed and Global mode is off/admin-only (pass 2). Remaining: the Ollama tray updater (use headless `ollama serve` or a firewall rule). | Security page → "Attempt an outbound connection" + Attestation. Pull the network cable first. |
-| R2 | Router holding several models, picks per task, accepts new models without redesign | `config.py` (`CHAT_MODEL`, `*_FALLBACKS`), `llm.resolve_model()` | **Missing.** There are three fixed roles (chat, embed, vision) with first-available fallback. No task→model routing, no registry, no per-task policy. Adding a model means editing `config.py` lists. | Not demoable. At most, show the masthead model pill. |
+| R2 | Router holding several models, picks per task, accepts new models without redesign | `config/models.yaml`, `core/registry.py`, `core/hardware.py`, `core/router.py`, `scripts/eval_router.py` | **Done in code (pass 3); not yet exercised with real models.** It covers:<br>- a registry of 16 models;<br>- a rule-based classifier across 6 task types;<br>- capability, install and memory filtering with hardware profiles;<br>- audited decisions and a "why this model" caption in the UI;<br>- a scorecard;<br>- adding a model = one YAML entry + `ollama pull` (tested). | Models page: hardware profile, current routing per task, registry, recent decisions, scorecard. Ask a code question and a document question, and compare the 🧭 captions. |
 | R3 | Agent loop plans multi-step work, calls local tools, iterates | `agent.py` | **Partial.** Iterative ReAct-style loop (≤8 steps, one tool per turn), no explicit plan. Tools: KB search, equipment dossier, list docs/tags, sandboxed Python, generate docx/pdf/pptx, xlsx, chart. | Chat: "Plot P-2104B vibration vs alert limit and give me a workbook", then approve each gated step. Expand "How this answer was reached". |
 | R3a | Tool: file read/write | none | **Missing.** There's no file tool. Writes happen only through generators, and the sandbox can't read inputs (by design). | none |
 | R3b | Tool: sandboxed code | `core/sandbox.py` | **Done**, with the escapes in §8 | Security → Run sandbox self-test. Chat calc with approval. |

@@ -34,21 +34,35 @@ for _p in (DATA, DOCUMENTS, UPLOADS, INDEX, EVAL, GENERATED, LOGS, SANDBOX):
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 OLLAMA_TIMEOUT = 300          # seconds; first call after a cold start is slow
 
-# Main reasoning + tool-calling model.
-# Primary choice: qwen2.5:7b-instruct  (Apache-2.0, reliable tool calling)
-# Backup:         llama3.1:8b          (also good at tool calling in Ollama)
-# Small fallback: qwen2.5:3b-instruct  (if VRAM is tight or the laptop is shared)
+# ---------------------------------------------------------------------------
+# Models: the router (core/router.py) picks one per task from the registry
+# ---------------------------------------------------------------------------
+# Every model the workbench may use is described in config/models.yaml
+# (capabilities, memory, licence, quality/speed). Adding one is an entry there
+# plus `ollama pull` - no code change. SIH_MODEL_REGISTRY overrides the path.
+MODEL_REGISTRY = ROOT / "config" / "models.yaml"
+
+# The three fixed roles this used to be. They are now PREFERENCES: set one
+# (or SIH_CHAT_MODEL / SIH_EMBED_MODEL / SIH_VISION_MODEL) and the router
+# prefers that model whenever it is installed, capable and fits in memory.
 CHAT_MODEL = os.environ.get("SIH_CHAT_MODEL", "qwen2.5:7b-instruct")
 CHAT_MODEL_FALLBACKS = ["llama3.1:8b", "qwen2.5:3b-instruct", "qwen2.5:7b"]
-
-# Embeddings. Small enough to run on CPU, which keeps VRAM free for the LLM.
 EMBED_MODEL = os.environ.get("SIH_EMBED_MODEL", "nomic-embed-text")
 EMBED_DIM_HINT = 768
-
-# Vision model, used ONLY for images and only when asked. Loaded on demand and
-# unloaded immediately afterwards so it never shares VRAM with the chat model.
 VISION_MODEL = os.environ.get("SIH_VISION_MODEL", "moondream")
 VISION_MODEL_FALLBACKS = ["llava:7b", "qwen2.5vl:7b", "minicpm-v"]
+
+# Memory the router always leaves free for the OS, the app and the browser.
+ROUTER_RESERVE_RAM_GB = 2.0
+ROUTER_RESERVE_VRAM_GB = 0.4
+# Optional small-model tie-break for the task classifier. Off by default: the
+# rule-based classifier decides; the model is only asked when two task types
+# tie and it is installed.
+ROUTER_LLM_TIEBREAK = os.environ.get("SIH_ROUTER_LLM_TIEBREAK", "0") == "1"
+ROUTER_TIEBREAK_MODEL = "qwen2.5:1.5b-instruct"
+
+# Where scripts/eval_router.py writes its scorecards (the app shows latest).
+SCORECARDS = DATA / "scorecards"
 
 # Generation settings
 TEMPERATURE = 0.1             # low: we want faithful extraction, not prose

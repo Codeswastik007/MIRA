@@ -19,6 +19,7 @@ data/generated/
 data/uploads/
 data/sandbox/
 data/settings.json
+data/scorecards/
 data/_reset_backups/
 
 # Local env

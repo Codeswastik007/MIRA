@@ -10,19 +10,26 @@ from core import netguard, status
 UP = {"reachable": True, "models": ["qwen2.5:7b-instruct", "nomic-embed-text:latest"]}
 
 
-def test_model_green_when_installed_and_answering():
+@pytest.fixture
+def roomy(fake_models):
+    """Fixed hardware with plenty of free memory: badges depend only on
+    what is installed, never on this machine's RAM/VRAM."""
+    fake_models([], ram_free=12, vram_free=5.9)
+
+
+def test_model_green_when_installed_and_answering(roomy):
     b = status.model_badge(UP, ping=lambda m: {"ok": True})
     assert b["state"] == "normal" and b["label"] == "qwen2.5:7b-instruct"
 
 
-def test_model_amber_when_ollama_up_but_model_missing():
+def test_model_amber_when_ollama_up_but_model_missing(roomy):
     b = status.model_badge({"reachable": True,
                             "models": ["nomic-embed-text:latest"]},
                            ping=lambda m: pytest.fail("no ping expected"))
     assert b["state"] == "caution" and "not installed" in b["label"]
 
 
-def test_model_amber_when_installed_but_ping_fails():
+def test_model_amber_when_installed_but_ping_fails(roomy):
     b = status.model_badge(UP, ping=lambda m: {"ok": False,
                                               "detail": "HTTP 500"})
     assert b["state"] == "caution" and "not answering" in b["label"]
@@ -33,10 +40,23 @@ def test_model_red_when_ollama_down():
     assert b["state"] == "alarm" and "Ollama down" in b["label"]
 
 
-def test_fallback_model_counts_as_installed(monkeypatch):
+def test_fallback_model_counts_as_installed(roomy):
     b = status.model_badge({"reachable": True, "models": ["llama3.1:8b"]},
                            ping=lambda m: {"ok": True})
     assert b["state"] == "normal" and b["label"] == "llama3.1:8b"
+
+
+def test_model_amber_when_only_a_memory_tight_model_is_available(
+        fake_models):
+    fake_models([], ram_free=3.0, vram_free=1.0)
+    b = status.model_badge(UP, ping=lambda m: {"ok": True})
+    assert b["state"] == "caution" and "memory-tight" in b["label"]
+
+
+def test_badge_detail_is_the_routers_why(roomy):
+    b = status.model_badge(UP, ping=lambda m: {"ok": True})
+    assert b["route"]["task"] == "doc_qa"
+    assert b["detail"].startswith("qwen2.5:7b-instruct")
 
 
 def test_ping_model_really_calls_ollama_show(monkeypatch):

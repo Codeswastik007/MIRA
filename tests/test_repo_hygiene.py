@@ -25,6 +25,7 @@ RUNTIME_PATHS = [
     "data/generated/report_x.docx", "data/uploads/new.pdf",
     "data/sandbox/run_1/out.xlsx", "data/settings.json",
     "data/_reset_backups/20260101/accounts.db",
+    "data/scorecards/latest.json",
 ]
 
 

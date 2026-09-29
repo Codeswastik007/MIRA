@@ -173,8 +173,14 @@ def answer(question: str, sources: list[dict], history: list[dict],
     messages = [{"role": "system", "content": system}, *history,
                {"role": "user", "content": question}]
 
+    from core import router
+    decision = router.route("doc_qa", actor=username)
+    if not decision.model:
+        return {"text": f"⚠ {decision.why}", "model": "",
+                "elapsed_s": 0.0, "citations": [], "verification": None,
+                "route": decision.brief()}
     t0 = time.time()
-    reply = llm.chat(messages, tools=[])
+    reply = llm.chat(messages, model=decision.model, tools=[])
     elapsed = round(time.time() - t0, 2)
     text = reply.get("content", "")
 
@@ -199,4 +205,5 @@ def answer(question: str, sources: list[dict], history: list[dict],
                                 "ok": verification["ok"]}, actor=username)
     citations = [f"{s['label']} — {s['url']}" for s in sources]
     return {"text": text, "model": reply.get("model"), "elapsed_s": elapsed,
-           "citations": citations, "verification": verification}
+           "citations": citations, "verification": verification,
+           "route": decision.brief()}

@@ -27,3 +27,8 @@ reportlab==5.0.1         # PDF reports (and the corpus scripts)
 
 # Local model calls (core/llm.py talks to Ollama's REST API on loopback)
 requests==2.34.2
+
+# Model router (core/registry.py reads config/models.yaml; core/hardware.py
+# reads free RAM)
+pyyaml==6.0.3
+psutil==7.2.2
