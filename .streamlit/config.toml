@@ -14,13 +14,19 @@ font = "sans serif"
 
 [server]
 # The workbench is on-premise. Do not phone home, do not collect usage stats.
+# Listen on loopback only. Setting the address explicitly also stops
+# Streamlit's startup banner from calling checkip.amazonaws.com and
+# "connecting" to 8.8.8.8 to work out external / LAN URLs.
+# launch.py refuses to start if any of these four protections is changed.
+address = "127.0.0.1"
 headless = true
-enableCORS = false
+enableCORS = true
 enableXsrfProtection = true
 fileWatcherType = "auto"
 
 [browser]
 gatherUsageStats = false
+serverAddress = "127.0.0.1"
 
 [client]
 toolbarMode = "minimal"

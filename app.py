@@ -56,6 +56,8 @@ netguard.install()
 from core import (accounts, answercache, audit, chatstore, citecheck,  # noqa: E402
                   conflicts, globalfetch, kb, llm, outputs, plantwatch,
                   preview, sandbox)
+from core import claims                                           # noqa: E402
+from core import status as badges                                # noqa: E402
 from ui import theme                                             # noqa: E402
 import agent as agent_mod                                        # noqa: E402
 
@@ -205,6 +207,18 @@ def _status() -> dict:
 
 
 S = _status()
+# Global mode: off by default, admin-only, re-read every run so a toggle
+# takes effect on everyone's next interaction.
+GLOBAL_ON = globalfetch.enabled()
+GLOBAL_ALLOWED = globalfetch.allowed_for(USER)
+
+# Every badge is checked against reality, not read from a config flag.
+BADGES = {
+    "airgap": badges.airgap_badge(),
+    "approval": badges.approval_badge(agent_mod.Agent().tools,
+                                      agent_mod.SIDE_EFFECT_TOOLS),
+    "model": badges.model_badge(S["llm"]),
+}
 
 
 def _ensure_active_chat() -> dict:
@@ -253,20 +267,29 @@ with st.sidebar:
         st.rerun()
 
     theme.nav_section("Knowledge Mode")
-    m1, m2 = st.columns(2)
-    if m1.button(("\u25cf " if SS.default_mode == "private" else "") + "Private",
-                use_container_width=True,
-                type="primary" if SS.default_mode == "private" else "secondary"):
+    if not GLOBAL_ALLOWED:
         SS.default_mode = "private"
-        st.rerun()
-    if m2.button(("\u25cf " if SS.default_mode == "global" else "") + "Global",
-                use_container_width=True,
-                type="primary" if SS.default_mode == "global" else "secondary"):
-        SS.default_mode = "global"
-        st.rerun()
-    st.caption("Company knowledge · on-premise documents only" if
-              SS.default_mode == "private" else
-              "Public knowledge · explicitly provided sources only")
+        st.caption("Company knowledge \u00b7 on-premise documents only. "
+                   "Global mode is " + ("restricted to administrators."
+                                        if GLOBAL_ON else "off."))
+    else:
+        m1, m2 = st.columns(2)
+        if m1.button(("\u25cf " if SS.default_mode == "private" else "")
+                     + "Private", use_container_width=True,
+                     type="primary" if SS.default_mode == "private"
+                     else "secondary"):
+            SS.default_mode = "private"
+            st.rerun()
+        if m2.button(("\u25cf " if SS.default_mode == "global" else "")
+                     + "Global", use_container_width=True,
+                     type="primary" if SS.default_mode == "global"
+                     else "secondary"):
+            SS.default_mode = "global"
+            st.rerun()
+        st.caption("Company knowledge \u00b7 on-premise documents only" if
+                   SS.default_mode == "private" else
+                   "Public knowledge \u00b7 explicitly provided sources "
+                   "only \u00b7 CONTROLLED EGRESS")
 
     theme.nav_section("Recent Chats")
     chats = chatstore.list_chats(USER["username"], limit=12)
@@ -313,22 +336,25 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 # Masthead (every page)
 # ---------------------------------------------------------------------------
-_pills = [
-    theme.pill("Air-gap enforced" if config.ENFORCE_AIRGAP else "Air-gap off",
-               "normal" if config.ENFORCE_AIRGAP else "alarm"),
-    theme.pill("Approval gate on" if config.REQUIRE_APPROVAL
-               else "Approval gate off",
-               "normal" if config.REQUIRE_APPROVAL else "alarm"),
-    theme.pill(config.CHAT_MODEL,
-               "normal" if S["llm"].get("reachable") else "alarm"),
-]
+_pills = [theme.pill(BADGES[k]["label"], BADGES[k]["state"])
+          for k in ("airgap", "approval", "model")]
 theme.masthead(config.APP_NAME, config.PROBLEM_ID,
                f"{config.ORG} \u2014 {config.APP_SUBTITLE}", _pills)
+if GLOBAL_ON:
+    theme.egress_banner(
+        "CONTROLLED EGRESS \u2014 Global mode is ON",
+        "Administrators can fetch explicitly pasted public URLs through a "
+        "separate, SSRF-checked fetcher process. Every fetch is audited. "
+        "The reasoning process itself still cannot open a connection.")
 
 if not S["llm"].get("reachable"):
     st.error(f"The local model server is not answering on "
              f"{config.OLLAMA_HOST}. Start it with `ollama serve`, then "
              f"reload. {S['llm'].get('error', '')}")
+elif BADGES["model"]["state"] != "normal":
+    st.warning(f"{BADGES['model']['detail']} Questions are answered in "
+               f"search-only mode (cited passages, no AI answer) until a "
+               f"chat model is available.")
 
 
 # ---------------------------------------------------------------------------
@@ -363,8 +389,24 @@ def _verify_and_store_private(chat_id: str, question: str,
                             if e["type"] in ("error", "tool_error")), None)
         msg = (error_event.get("text") or str(error_event.get("result")))\
             if error_event else "No response was produced."
+        if error_event and error_event.get("llm_unavailable"):
+            _store_search_only(chat_id, question, msg)
+            return
         chatstore.add_message(chat_id, "assistant", f"\u26a0 {msg}",
                               {"error": True})
+
+
+def _store_search_only(chat_id: str, question: str, reason: str) -> None:
+    """No chat model can answer: show the retrieved passages themselves,
+    labelled as such, rather than only an error. Never cached."""
+    res = agent_mod.search_only_answer(question, reason)
+    chatstore.add_message(chat_id, "assistant", res["text"],
+                          {"citations": res["citations"],
+                           "search_only": True})
+    audit.log("answer.search_only",
+              {"chat_id": chat_id, "question": question,
+               "reason": reason.splitlines()[0] if reason else "",
+               "passages": res["count"]}, actor=USER["username"])
 
 
 def _trace_steps() -> list[dict]:
@@ -443,7 +485,7 @@ def page_chat() -> None:
                     cits = meta["citations"][:4]
                     picks = st.columns(len(cits))
                     for i, c in enumerate(cits):
-                        if picks[i].button(f"Open {c.split()[0]}",
+                        if picks[i].button(f"Open {c.split()[0].rstrip(',')}",
                                            key=f"op_{m['id']}_{i}"):
                             audit.log("source.viewed",
                                       {"chat_id": chat["id"], "citation": c},
@@ -485,6 +527,11 @@ def page_chat() -> None:
                 _verify_and_store_private(chat["id"], ag.last_question, ag,
                                           events)
                 st.rerun()
+        elif mode == "global" and not GLOBAL_ALLOWED:
+            st.info("This is a Global-mode chat. Global mode is "
+                    + ("restricted to administrators." if GLOBAL_ON
+                       else "currently off.")
+                    + " Its history is read-only.")
         else:
             question = st.chat_input(
                 "Ask about an SOP, work order, incident or equipment tag"
@@ -519,10 +566,18 @@ def page_chat() -> None:
                              "verification": cached.get("verification"),
                              "cached": True, "match": cached.get("match")})
                     else:
-                        with st.spinner("Searching the corpus\u2026"):
-                            events = ag.ask(question)
-                        _verify_and_store_private(chat["id"], question, ag,
-                                                  events)
+                        try:
+                            llm.chat_model()
+                            no_model = ""
+                        except llm.LLMError as exc:
+                            no_model = str(exc)
+                        if no_model:
+                            _store_search_only(chat["id"], question, no_model)
+                        else:
+                            with st.spinner("Searching the corpus\u2026"):
+                                events = ag.ask(question)
+                            _verify_and_store_private(chat["id"], question,
+                                                      ag, events)
                 else:
                     sources = chatstore.get_sources_text(chat["id"])
                     history = [{"role": m["role"], "content": m["content"]}
@@ -530,8 +585,7 @@ def page_chat() -> None:
                               if m["role"] in ("user", "assistant")]
                     with st.spinner("Answering from the added sources\u2026"):
                         result = globalfetch.answer(
-                            question, sources, history,
-                            username=USER["username"])
+                            question, sources, history, user=USER)
                     chatstore.add_message(
                         chat["id"], "assistant", result["text"],
                         {"model": result.get("model"),
@@ -569,19 +623,24 @@ def page_chat() -> None:
                 with st.spinner(f"Rendering {cit}\u2026"):
                     out = preview.render(cit, SS.focus.get("passage", ""))
                 if not out.get("ok"):
-                    st.warning(out.get("error", "Could not render this page."))
+                    st.warning(out.get("error")
+                               or "Could not render this source.")
                 else:
                     meta = preview.describe(out["doc_id"])
-                    theme.raw(theme.pill(f"page {out['page']} of "
-                                        f"{out['pages']}", "info", dot=False)
+                    where = (f"page {out['page']} of {out['pages']}"
+                             if out["kind"] == "pdf" else out["kind"])
+                    theme.raw(theme.pill(where, "info", dot=False)
                              + theme.pill("passage located" if out["located"]
                                          else "passage not located",
                                          "normal" if out["located"]
                                          else "caution", dot=False))
-                    st.image(out["image"], use_container_width=True)
+                    if out["kind"] == "text":
+                        theme.raw(preview.text_html(out))
+                    else:
+                        st.image(out["image"], use_container_width=True)
                     st.caption(f"{out['filename']} \u2014 "
-                              f"{meta.get('doc_type', '')}. Highlight found "
-                              f"by {out['method']}.")
+                              f"{meta.get('doc_type', '')}. "
+                              f"{out['method'].capitalize()}.")
                 if st.button("Close source"):
                     SS.focus = None
                     st.rerun()
@@ -601,7 +660,7 @@ def page_chat() -> None:
                         with st.spinner("Fetching (in an isolated process, "
                                         "SSRF-checked)\u2026"):
                             result = globalfetch.fetch_url(
-                                url.strip(), username=USER["username"])
+                                url.strip(), user=USER)
                         chatstore.add_source(
                             chat["id"], url=url.strip(),
                             final_url=result.get("final_url", url.strip()),
@@ -754,60 +813,62 @@ def page_corpus() -> None:
 # ---------------------------------------------------------------------------
 def page_security() -> None:
     st.markdown("### Security & Sovereignty Architecture")
-    st.caption("How this workbench protects company data and guarantees "
-              "on-premise execution.")
+    st.caption("What this workbench does to keep company data on this "
+               "machine \u2014 each claim below names the automated test "
+               "that proves it, and the limits are stated, not hidden.")
 
+    model = BADGES["model"]
     c1, c2 = st.columns(2, gap="medium")
     with c1:
         html = (theme.spec_card_open("PRIVATE MODE (DEFAULT)", "normal")
-               + theme.spec_row("AI Inference", f"LOCAL ({config.CHAT_MODEL})",
+               + theme.spec_row("AI inference", f"LOCAL \u00b7 {model['label']}",
+                                model["state"])
+               + theme.spec_row("Knowledge", "Company documents on this machine")
+               + theme.spec_row("Retrieval", "In-process numpy vectors + BM25 "
+                                "(no vector database)")
+               + theme.spec_row("Cloud AI", "NONE \u00b7 loopback Ollama only",
                                 "normal")
-               + theme.spec_row("Knowledge", "Private company data (on-premise)")
-               + theme.spec_row("Vector storage", "Local index (FAISS/keyword)")
-               + theme.spec_row("External AI", "NONE (zero data leaves server)",
-                                "normal")
-               + theme.spec_row("Web access", "BLOCKED (fully air-gapped)",
-                                "normal")
+               + theme.spec_row("Network from this process",
+                                "Refused except loopback (netguard)",
+                                BADGES["airgap"]["state"])
                + "</div>")
         theme.raw(html)
     with c2:
-        html = (theme.spec_card_open("GLOBAL MODE", "info")
-               + theme.spec_row("AI Inference", f"LOCAL ({config.CHAT_MODEL})",
-                                "info")
-               + theme.spec_row("Knowledge", "Public web sources (explicit URLs)")
-               + theme.spec_row("Fetching", "Isolated subprocess, SSRF-checked",
-                                "info")
-               + theme.spec_row("External AI", "NONE (strictly local inference)",
-                                "normal")
-               + theme.spec_row("Web access", "ENABLED (SSRF-protected fetch only)",
-                                "caution")
+        gstate = "alarm" if GLOBAL_ON else "normal"
+        html = (theme.spec_card_open("GLOBAL MODE \u00b7 "
+                                     + ("ON" if GLOBAL_ON else "OFF"),
+                                     gstate)
+               + theme.spec_row("Status", "ON \u00b7 CONTROLLED EGRESS"
+                                if GLOBAL_ON else "OFF (default)", gstate)
+               + theme.spec_row("Who", "Administrators only")
+               + theme.spec_row("Knowledge", "Only URLs an admin pastes")
+               + theme.spec_row("Fetching", "Separate process \u00b7 no auto-"
+                                "redirects \u00b7 every hop & address checked")
+               + theme.spec_row("AI inference", "LOCAL \u00b7 sees fetched text "
+                                "only, never the private index")
                + "</div>")
         theme.raw(html)
 
     st.markdown("")
     theme.guarantee(
-        "<b>Important guarantee:</b> Global mode fetches public content "
-        "through a separate, isolated process that never shares memory "
-        "with the reasoning process. The process that thinks about your "
-        "data is the same process proven, by <code>core/netguard.py</code>, "
-        "to be incapable of an outbound connection \u2014 fetching happens "
-        "elsewhere, on purpose, and every fetch is logged.")
+        "<b>What is guaranteed, and where it stops:</b> the process that "
+        "reads your documents and runs the model refuses every non-loopback "
+        "connection, datagram and DNS lookup made through Python's socket "
+        "module, and records each attempt. Global mode, when an "
+        "administrator turns it on, fetches pasted public URLs in a "
+        "<i>separate</i> process, and every fetch is logged. The guard does "
+        "not cover other processes or native code that bypasses Python's "
+        "sockets \u2014 a host firewall rule is the machine-wide control.")
 
     st.markdown("")
-    theme.checkgrid([
-        "Session-based authentication with admin approval workflow",
-        "Role-based access control (Admin / Operator / Employee)",
-        "Strict company-data isolation between Private and Global modes",
-        "Hash-chained, tamper-evident audit logging for every query, "
-        "approval and fetch",
-        "Local-only models via Ollama \u2014 no cloud LLM APIs configured",
-        "SSRF defence: loopback, private IPs and cloud metadata blocked "
-        "on every fetch",
-        "Citations mechanically verified before being shown, not just "
-        "requested by prompt",
-        "Approval gate: code execution and file writes pause for a "
-        "human click",
-    ])
+    theme.checkgrid([c["text"] for c in claims.SECURITY_CLAIMS])
+    with st.expander("How each claim is tested, and known limits"):
+        for c in claims.SECURITY_CLAIMS:
+            st.markdown(f"**{c['text']}**  \n"
+                        + "  \n".join(f"`{e}`" for e in c["evidence"]))
+        st.markdown("**Known limits**  \n"
+                    + "  \n".join(f"- {t}" for t in claims.LIMITS))
+
 
     st.markdown("---")
     st.markdown("###### Audit chain")
@@ -860,22 +921,30 @@ def page_security() -> None:
 
     st.markdown("---")
     st.markdown("###### Network isolation")
+    # One snapshot (S["net"], taken once per run) feeds these tiles, the
+    # attestation below and the status bar at the bottom of the page.
     n = S["net"]
     theme.tiles([
         theme.tile(str(n["external_attempts_blocked"]), "Blocked outbound",
-                  state="normal"),
-        theme.tile(str(n["dns_lookups_blocked"]), "Blocked lookups",
+                  "connects, datagrams and DNS", state="normal"),
+        theme.tile(str(n["dns_lookups_blocked"]), "of which DNS",
                   state="normal"),
         theme.tile(str(n["local_connections_allowed"]), "Loopback allowed",
                   n["ollama_host"], state="info"),
     ])
+    if n["audit_failures"]:
+        st.error(f"{n['audit_failures']} blocked attempt(s) could not be "
+                 f"written to the audit trail.")
     if st.button("Attempt an outbound connection", type="primary"):
         with st.spinner("Trying to reach a public address, on purpose\u2026"):
-            r = netguard.self_test()
+            SS.egress_test = netguard.self_test()
+        st.rerun()            # re-render every counter from one new snapshot
+    if SS.get("egress_test"):
+        r = SS.egress_test
         (st.success if r["passed"] else st.error)(r["summary"])
         st.dataframe(r["probes"], use_container_width=True, hide_index=True)
     with st.expander("Attestation"):
-        st.code(netguard.attestation_text(), language="text")
+        st.code(netguard.attestation_text(n), language="text")
 
 
 # ---------------------------------------------------------------------------
@@ -902,6 +971,17 @@ def page_admin() -> None:
         theme.tile(str(cnt["operators"]), "Operators", state="idle"),
         theme.tile(str(cnt["admins"]), "Administrators", state="idle"),
     ])
+
+    st.markdown("###### Controlled egress")
+    st.caption("Global mode is the only feature that reaches the internet: "
+               "an administrator pastes a public URL, a separate "
+               "SSRF-checked process fetches it, and every fetch is audited. "
+               "Off by default.")
+    want = st.toggle("Enable Global mode (CONTROLLED EGRESS)",
+                     value=GLOBAL_ON, key="global_toggle")
+    if want != GLOBAL_ON:
+        globalfetch.set_enabled(want, user=USER)
+        st.rerun()
 
     tab_pending, tab_users, tab_audit = st.tabs(
         ["Pending Requests", "User Management", "Activity / Audit Logs"])
@@ -998,7 +1078,6 @@ theme.title_block([
      "normal" if S["chain"]["ok"] else "alarm"),
     ("Egress", f"{S['net']['external_attempts_blocked']} blocked",
      "normal" if config.ENFORCE_AIRGAP else "alarm"),
-    ("Model", config.CHAT_MODEL,
-     "normal" if S["llm"].get("reachable") else "alarm"),
+    ("Model", BADGES["model"]["label"], BADGES["model"]["state"]),
     ("User", f"{USER['username']} \u00b7 {USER['role']}", "idle"),
 ])

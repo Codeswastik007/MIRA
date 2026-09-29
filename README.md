@@ -67,11 +67,19 @@ ollama serve
 export ADMIN_PASSWORD="<your own password, 8+ chars>"      # Mac/Linux
 $env:ADMIN_PASSWORD = "<your own password, 8+ chars>"       # Windows PowerShell
 
-# 4. Run it
-streamlit run app.py
+# 4. (Recommended) point at Tesseract explicitly - if set, it must be valid
+$env:SIH_TESSERACT_CMD = "C:\Program Files\Tesseract-OCR\tesseract.exe"
+
+# 5. Before a demo: clean state, fresh index, admin seeded, READY/NOT READY
+python scripts/demo_reset.py
+
+# 6. Run it - always through the launcher, never `streamlit run` directly:
+#    it installs the air-gap guard before Streamlit loads and refuses to
+#    start on an unsafe configuration
+python launch.py
 ```
 
-First login: username `admin`, password whatever you set above. (Already have a `data/accounts.db` from an earlier run? Its admin keeps its old password; delete the file to re-seed.)
+Open http://127.0.0.1:8501. First login: username `admin`, password whatever you set above. (Already have a `data/accounts.db` from an earlier run? Its admin keeps its old password; run `scripts/demo_reset.py` to re-seed.)
 
 ## Project structure
 

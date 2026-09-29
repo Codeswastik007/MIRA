@@ -142,14 +142,42 @@ def resolve_model(preferred: str, fallbacks: Iterable[str]) -> str | None:
     Matching is prefix-tolerant so 'qwen2.5:7b-instruct' also matches a locally
     tagged 'qwen2.5:7b-instruct-q4_K_M'.
     """
-    have = available_models()
-    if not have:
-        return None
+    return pick_model(preferred, fallbacks, available_models())
+
+
+def pick_model(preferred: str, fallbacks: Iterable[str],
+               have: Iterable[str]) -> str | None:
+    """resolve_model() without the network call: choose from `have`."""
+    have = list(have or [])
     for want in [preferred, *fallbacks]:
         for h in have:
             if h == want or h.startswith(want) or h.split(":")[0] == want:
                 return h
     return None
+
+
+_PING_CACHE: dict[str, tuple[float, bool, str]] = {}
+PING_TTL_S = 30.0
+
+
+def ping_model(model: str) -> dict:
+    """Does Ollama answer for this model right now? Uses /api/show, which
+    reads the model's manifest without loading weights into memory - cheap
+    enough to run on every page render (cached PING_TTL_S seconds). It
+    proves the server is up and the model is installed and readable; it
+    does not prove a generation would succeed within any time bound."""
+    now = time.time()
+    hit = _PING_CACHE.get(model)
+    if hit and now - hit[0] < PING_TTL_S:
+        return {"ok": hit[1], "detail": hit[2], "cached": True}
+    try:
+        r = _SESSION.post(_url("/api/show"), json={"model": model}, timeout=5)
+        ok = r.status_code == 200
+        detail = "ok" if ok else f"HTTP {r.status_code}"
+    except requests.exceptions.RequestException as exc:
+        ok, detail = False, type(exc).__name__
+    _PING_CACHE[model] = (now, ok, detail)
+    return {"ok": ok, "detail": detail, "cached": False}
 
 
 def chat_model() -> str:

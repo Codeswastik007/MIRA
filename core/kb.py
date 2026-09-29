@@ -588,6 +588,22 @@ def all_tags() -> list[dict]:
         key=lambda d: (-d["mentions"], d["tag"]))
 
 
+def chunks_for(doc_id: str, section: str | None = None) -> list[dict]:
+    """Every chunk of one document (optionally one section / sheet), in the
+    order they were indexed. Lets a caller reassemble a table whose header
+    row lives only in its first chunk."""
+    load()
+    return [dict(c) for c in _CHUNKS
+            if c["doc_id"] == doc_id
+            and (section is None or c.get("section") == section)]
+
+
+def chunks_by_citation(citation: str) -> list[dict]:
+    """Chunks whose citation string is exactly this one (index order)."""
+    load()
+    return [dict(c) for c in _CHUNKS if c.get("citation") == citation]
+
+
 def get_chunk(chunk_id: str) -> dict | None:
     load()
     for c in _CHUNKS:

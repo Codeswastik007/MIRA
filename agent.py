@@ -319,6 +319,12 @@ def _hits_payload(hits: list[dict]) -> dict:
     }
 
 
+# Tools that execute code or write files. Every one of these must be
+# approval-gated; core.status.approval_badge() checks that it is.
+SIDE_EFFECT_TOOLS = ("run_python_calculation", "generate_document",
+                     "generate_spreadsheet", "generate_chart")
+
+
 # ---------------------------------------------------------------------------
 # Agent
 # ---------------------------------------------------------------------------
@@ -433,7 +439,8 @@ class Agent:
             try:
                 reply = llm.chat(self.messages, tools=self.tool_schemas())
             except llm.LLMError as exc:
-                events.append({"type": "error", "text": str(exc)})
+                events.append({"type": "error", "text": str(exc),
+                               "llm_unavailable": True})
                 return events
 
             calls = llm.normalise_tool_calls(reply)
@@ -598,6 +605,47 @@ class Agent:
             question=self.last_question, kind=str(args.get("kind") or "line"))
         return {"ok": rec["ok"], "path": rec["path"],
                 "filename": rec["filename"], "size_kb": rec["size_kb"]}
+
+
+# ---------------------------------------------------------------------------
+# Search-only fallback: no model, still useful, never pretends
+# ---------------------------------------------------------------------------
+SEARCH_ONLY_LABEL = "Search-only mode: AI answer unavailable"
+
+
+def _snippet(hit: dict, limit: int = 320) -> str:
+    text = hit.get("body") or hit.get("text") or ""
+    if text.startswith("[") and "\n" in text:      # drop the chunk header
+        text = text.split("\n", 1)[1]
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def search_only_answer(question: str, reason: str, k: int | None = None
+                       ) -> dict:
+    """What to show when no chat model can answer: the retrieved passages
+    themselves, with their citations, clearly labelled as NOT an AI answer.
+    Returns {"text", "citations", "count"}."""
+    hits = kb.search(question, k=k or config.RETRIEVE_K)
+    parts = [ln.strip() for ln in (reason or "no chat model is available")
+             .strip().splitlines() if ln.strip()]
+    why = parts[0]
+    if why.endswith(":") and len(parts) > 1:      # "... Run:\n ollama pull x"
+        why = f"{why} {parts[1]}"
+    lines = [f"**{SEARCH_ONLY_LABEL}.** {why}",
+             "",
+             "Nothing below was written by a model. These are the most "
+             "relevant passages from the documents - open a citation to "
+             "read it in the source."]
+    if not hits:
+        lines += ["", "No matching passages were found in the indexed "
+                      "documents."]
+    for n, h in enumerate(hits, 1):
+        lines += ["", f"{n}. **[{h['citation']}]**",
+                  "   > " + _snippet(h).replace("\n", " ")]
+    citations = list(dict.fromkeys(h["citation"] for h in hits))
+    return {"text": "\n".join(lines), "citations": citations,
+            "count": len(hits)}
 
 
 # ---------------------------------------------------------------------------

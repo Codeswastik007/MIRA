@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 
 import config
-from core import audit, llm
+from core import audit, llm, settings
 
 FETCHER = Path(__file__).resolve().parent.parent / "services" / "fetcher.py"
 HARD_TIMEOUT_S = 15
@@ -49,18 +49,57 @@ class GlobalFetchError(Exception):
 
 
 # ---------------------------------------------------------------------------
+# The switch: off by default, admin-only, every refusal audited
+# ---------------------------------------------------------------------------
+def enabled() -> bool:
+    """Global mode is OFF unless an administrator has turned it on."""
+    return bool(settings.get("global_mode_enabled"))
+
+
+def allowed_for(user: dict | None) -> bool:
+    return enabled() and (user or {}).get("role") == "admin"
+
+
+def set_enabled(on: bool, *, user: dict) -> None:
+    """Turn Global mode on or off. Administrators only."""
+    if (user or {}).get("role") != "admin":
+        audit.log("global.toggle_refused", {"requested": bool(on)},
+                  actor=(user or {}).get("username", "anonymous"))
+        raise PermissionError("Only an administrator can change Global mode.")
+    settings.set("global_mode_enabled", bool(on), actor=user["username"])
+
+
+def _require(user: dict | None, action: str, detail: dict) -> str:
+    """Refuse (and audit the refusal) unless Global mode is on and the user
+    is an administrator. Checked server-side on every call - hiding the
+    button is not the control."""
+    name = (user or {}).get("username", "anonymous")
+    reason = ("Global mode is off. An administrator must turn it on."
+              if not enabled() else
+              "Global mode is restricted to administrators."
+              if (user or {}).get("role") != "admin" else "")
+    if reason:
+        audit.log("global.refused", {"action": action, "reason": reason,
+                                     **detail}, actor=name)
+        raise GlobalFetchError(reason)
+    return name
+
+
+# ---------------------------------------------------------------------------
 # The subprocess boundary
 # ---------------------------------------------------------------------------
-def fetch_url(url: str, *, username: str) -> dict:
+def fetch_url(url: str, *, user: dict) -> dict:
     """Fetch one URL via the isolated subprocess. Raises GlobalFetchError
     with a human-readable reason on any failure, including every SSRF
     refusal - the caller is expected to show that reason to the user, not
     swallow it, since 'why was this blocked' is itself part of the trust
     story."""
-    audit.log("global.fetch_attempt", {"url": url}, actor=username)
+    username = _require(user, "fetch", {"url": url})
+    audit.log("global.fetch_attempt", {"url": url, "role": user["role"]},
+              actor=username)
     try:
         proc = subprocess.run(
-            [sys.executable, str(FETCHER), url],
+            [sys.executable, "-I", str(FETCHER), url],
             capture_output=True, text=True, timeout=HARD_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         audit.log("global.fetch_blocked",
@@ -109,7 +148,7 @@ to you below.
 
 
 def answer(question: str, sources: list[dict], history: list[dict],
-          *, username: str) -> dict:
+          *, user: dict) -> dict:
     """Answer a question using only the given sources.
 
     sources: [{"label","url","title","text"}, ...] - typically
@@ -119,6 +158,7 @@ def answer(question: str, sources: list[dict], history: list[dict],
 
     Returns {text, model, elapsed_s, citations, verification}.
     """
+    username = _require(user, "answer", {"sources": len(sources)})
     if not sources:
         return {"text": ("No public sources have been added to this chat "
                         "yet. Paste a URL and click Add Source, then ask "

@@ -124,7 +124,9 @@ REQUIRE_APPROVAL = True
 # When True, this process physically cannot open a socket to anything except
 # loopback. Any attempt is blocked and recorded in the audit trail.
 ENFORCE_AIRGAP = True
-AIRGAP_ALLOWED_HOSTS = {"127.0.0.1", "::1", "localhost", "0.0.0.0", ""}
+# Destinations this process may connect to. 0.0.0.0 and "" are deliberately
+# absent: they are bind wildcards, never a legitimate place to connect to.
+AIRGAP_ALLOWED_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 # ---------------------------------------------------------------------------
 # Agent loop

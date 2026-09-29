@@ -108,9 +108,28 @@ def _css() -> str:
   max-width: 1500px;
 }}
 
-html, body, [class*="st-"], .stMarkdown, p, div, span, label {{
+html, body, [class*="st-"]:not([data-testid="stIconMaterial"]), .stMarkdown,
+p, div, span:not([data-testid="stIconMaterial"]), label {{
   font-family: var(--sans);
   color: var(--ink);
+}}
+
+/* Streamlit draws its icons - expander chevrons, the file uploader's upload
+   glyph, the password eye, the sidebar arrow - as ligatures in its bundled
+   "Material Symbols Rounded" font. If the broad rule above reaches them the
+   ligature NAME is printed instead ("_arrow_right" over an expander label,
+   "uploadUpload" on the uploader). Keep them on the icon font, always. */
+[data-testid="stIconMaterial"], [data-testid="stIconMaterial"] * {{
+  font-family: "Material Symbols Rounded" !important;
+  font-weight: normal !important;
+  font-style: normal;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+  word-wrap: normal;
+  direction: ltr;
+  -webkit-font-feature-settings: "liga";
+  font-feature-settings: "liga";
 }}
 body {{ -webkit-font-smoothing: antialiased; }}
 
@@ -503,6 +522,19 @@ def panel_open(title: str, note: str = "") -> str:
     return (f'<div class="wb-panel"><div class="wb-panel-hd">'
             f'<span class="t">{_esc(title)}</span>'
             f'<span class="n">{_esc(note)}</span></div>')
+
+
+def egress_banner(title: str, body: str) -> None:
+    """The red strip shown on every page while Global mode (the one feature
+    that reaches the internet) is switched on."""
+    fg, bg = STATE["alarm"]
+    st.markdown(
+        f'<div class="wb-egress" role="alert" style="border:1px solid {fg};'
+        f'border-left:6px solid {fg};background:{bg};color:{fg};'
+        f'padding:.55rem .8rem;margin:.2rem 0 .7rem 0;border-radius:3px">'
+        f'<div style="font-weight:800;letter-spacing:.06em">{_esc(title)}'
+        f'</div><div style="font-size:.8rem;color:var(--ink)">{_esc(body)}'
+        f'</div></div>', unsafe_allow_html=True)
 
 
 def tile(value: str, label: str, sub: str = "", state: State = "idle") -> str:

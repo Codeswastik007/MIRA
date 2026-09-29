@@ -48,20 +48,6 @@ def test_incident_report_extracts_and_chunks():
     assert len(chunks) >= 10
 
 
-@pytest.fixture
-def isolated_kb(tmp_path, monkeypatch, audit_file):
-    """Point kb's index files and in-memory state at a scratch location."""
-    from core import kb
-    for name, fname in (("CHUNKS_FILE", "chunks.json"),
-                        ("VECTORS_FILE", "vectors.npy"),
-                        ("META_FILE", "index_meta.json")):
-        monkeypatch.setattr(kb, name, tmp_path / fname)
-    for name in ("_CHUNKS", "_VECTORS", "_META", "_BM25", "_TAG_MAP",
-                 "_LOADED"):
-        monkeypatch.setattr(kb, name, getattr(kb, name))
-    return kb
-
-
 def test_rebuild_reports_and_audits_unparseable_files(tmp_path, isolated_kb,
                                                      audit_file):
     kb = isolated_kb

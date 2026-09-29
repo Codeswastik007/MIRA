@@ -40,7 +40,13 @@ SSRF defence, all of which must pass before a single byte is fetched:
     than one address only has to have ONE bad address to be refused.
   * Redirects are followed manually, one hop at a time, and each hop's
     resolved address is checked again before it is followed. A same-network
-    trick that only reveals itself after a 302 is still caught.
+    trick that only reveals itself after a 302 is still caught. (urllib's
+    default opener follows redirects by itself, which silently skipped this
+    check; the opener here has redirects and proxies switched off.)
+  * DNS is pinned: the connection may only go to an address that passed
+    the check, so a name that re-resolves between check and connect (DNS
+    rebinding) is refused.
+  * Only ports 80 and 443.
   * A hard timeout and a hard byte cap, so this can never be turned into a
     slow-loris hang or a multi-gigabyte download.
 """
@@ -58,6 +64,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlparse
 
 TIMEOUT_S = 8
+ALLOWED_PORTS = {80, 443}
 MAX_BYTES = 2_000_000        # 2 MB raw, well before extraction
 MAX_TEXT_CHARS = 12_000      # what actually gets returned
 MAX_REDIRECTS = 4
@@ -71,27 +78,37 @@ class FetchError(Exception):
 # ---------------------------------------------------------------------------
 # SSRF guard
 # ---------------------------------------------------------------------------
+METADATA_IPS = {"169.254.169.254", "fd00:ec2::254", "100.100.100.200"}
+
+
 def _is_blocked_ip(ip_str: str) -> bool:
+    """Anything that is not a globally routable unicast address is refused:
+    loopback, RFC1918, link-local (cloud metadata), CGNAT 100.64/10,
+    unspecified, reserved, documentation and multicast - including the same
+    addresses written as IPv4-mapped IPv6 (::ffff:127.0.0.1)."""
     try:
-        ip = ipaddress.ip_address(ip_str)
+        ip = ipaddress.ip_address(str(ip_str).split("%", 1)[0])
     except ValueError:
         return True                     # can't parse it -> don't trust it
-    return (
-        ip.is_loopback or ip.is_private or ip.is_link_local
-        or ip.is_multicast or ip.is_reserved or ip.is_unspecified
-        or str(ip) == "169.254.169.254"     # cloud metadata, belt and braces
-    )
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (not ip.is_global or ip.is_multicast
+            or str(ip) in METADATA_IPS)
+
+
+_real_getaddrinfo = socket.getaddrinfo
 
 
 def _resolve_all(host: str) -> list[str]:
     try:
-        infos = socket.getaddrinfo(host, None)
+        infos = _real_getaddrinfo(host, None)
     except socket.gaierror as exc:
         raise FetchError(f"Could not resolve host '{host}': {exc}")
     return sorted({info[4][0] for info in infos})
 
 
-def _check_host(host: str) -> None:
+def _check_host(host: str) -> set[str]:
+    """Resolve and validate every address. Returns the approved set."""
     if not host:
         raise FetchError("URL has no host.")
     addrs = _resolve_all(host)
@@ -102,9 +119,10 @@ def _check_host(host: str) -> None:
         raise FetchError(
             f"'{host}' resolves to a non-public address ({bad[0]}). "
             f"Refusing to fetch a local, private, or link-local target.")
+    return set(addrs)
 
 
-def _check_url(url: str) -> str:
+def _check_url(url: str) -> tuple[str, set[str]]:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise FetchError(f"Scheme '{parsed.scheme}' is not allowed. "
@@ -113,8 +131,63 @@ def _check_url(url: str) -> str:
         raise FetchError("URL has no hostname.")
     if parsed.username or parsed.password:
         raise FetchError("URLs with embedded credentials are not allowed.")
-    _check_host(parsed.hostname)
-    return parsed.hostname
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise FetchError("URL has an invalid port.")
+    if port not in ALLOWED_PORTS:
+        raise FetchError(f"Port {port} is not allowed. Only 80 and 443.")
+    return parsed.hostname, _check_host(parsed.hostname)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Hand every 3xx back to fetch() instead of following it, so each hop
+    is validated before anything is sent to it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    """No redirect following and no proxies (a proxy would make the address
+    checks meaningless: the connection would go to the proxy instead).
+    Passing an empty ProxyHandler stops build_opener() adding the default
+    one that reads HTTP(S)_PROXY from the environment."""
+    return urllib.request.build_opener(_NoRedirect,
+                                       urllib.request.ProxyHandler({}))
+
+
+_OPENER = _build_opener()
+
+
+class _pinned_dns:
+    """While active, a lookup of `host` may only return addresses that
+    passed the check - a re-resolution to anything else is refused."""
+
+    def __init__(self, host: str, approved: set[str]):
+        self.host, self.approved = host.lower(), approved
+
+    def _lookup(self, host, port, *a, **kw):
+        infos = _real_getaddrinfo(host, port, *a, **kw)
+        if str(host).lower() != self.host:
+            return infos
+        keep = [i for i in infos if i[4][0] in self.approved]
+        if not keep:
+            raise FetchError(
+                f"'{host}' re-resolved to "
+                f"{sorted({i[4][0] for i in infos})} after passing the check "
+                f"({sorted(self.approved)}). Refusing: possible DNS "
+                f"rebinding.")
+        return keep
+
+    def __enter__(self):
+        self._saved = socket.getaddrinfo
+        socket.getaddrinfo = self._lookup
+        return self
+
+    def __exit__(self, *exc):
+        socket.getaddrinfo = self._saved
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -181,12 +254,13 @@ def fetch(url: str) -> dict:
         if current in seen:
             raise FetchError("Redirect loop detected.")
         seen.add(current)
-        _check_url(current)          # re-validate on EVERY hop, not just hop 0
+        host, approved = _check_url(current)   # re-validate EVERY hop
 
         req = urllib.request.Request(
             current, headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*"})
         try:
-            resp = urllib.request.urlopen(req, timeout=TIMEOUT_S)
+            with _pinned_dns(host, approved):
+                resp = _OPENER.open(req, timeout=TIMEOUT_S)
         except urllib.error.HTTPError as exc:
             if exc.code in (301, 302, 303, 307, 308):
                 loc = exc.headers.get("Location")

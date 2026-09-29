@@ -10,12 +10,13 @@ existing `SIH_TESSERACT_CMD` env var).
 
 ### TL;DR — fix before any demo
 1. ✅ ~~**Windows checkout corrupts the central incident report PDF**~~, fixed in pass 1
-2. **Source viewer crashes** (`core/preview.py` is a copy of plantwatch.py). Pass 2, item 2.
+2. ✅ ~~**Source viewer crashes**~~, fixed in pass 2
 3. ✅ ~~**Tamper demo is a no-op**~~, fixed in pass 1
 4. ✅ ~~**Fresh clone can't log in**~~, fixed in pass 1
-5. **Streamlit phones `checkip.amazonaws.com` at startup**, before netguard. Pass 2, item 6.
+5. ✅ ~~**Streamlit phones `checkip.amazonaws.com` at startup**~~, fixed in pass 2 (launcher + config)
 6. ✅ ~~**PDF output fails**~~, fixed in pass 1
-7. **R2 (multi-model router) doesn't exist.** Not scheduled yet.
+7. **R2 (multi-model router) doesn't exist.** Not scheduled yet. **This is now the biggest gap against the problem statement.**
+8. **No chat model has been run end to end yet.** Everything above is verified without an LLM (search-only mode now covers that case).
 
 ---
 
@@ -50,8 +51,52 @@ Before pass 1 the same checkout dropped INC-2026-0042 and scored 11/15. Remainin
 - `test_app_audits_question_cache_hit_and_source_view` clicks "Open SOP-CDU2-014". The audit event is written, but the page then raises `AttributeError: preview.render` (item 2). The test only asserts the audit event.
 - "Refuse to start" is enforced when the app script runs (first page load). A process-level refusal belongs in the pass-2 launcher (item 6).
 
-### Pass 2 (pending): items 2, 6, 8, 9, 10
-Source viewer, pre-import netguard launcher + Streamlit config, sandbox hardening, Plant Watch false alarms, Global mode lockdown + SSRF.
+### Pass 2 (uncommitted working tree): items 2, 6, 8, 9, 10, 13, 14, 15, 16, 17, 18, 19
+
+| Item | What changed | Regression tests |
+|---|---|---|
+| 6 Launcher | New `launch.py`: installs netguard **before** Streamlit is imported, runs `core/preflight.py`, then starts Streamlit in-process on 127.0.0.1. It refuses to start (exit 2) on a bad `ADMIN_PASSWORD`, an invalid `SIH_TESSERACT_CMD`, an unsafe `.streamlit/config.toml`, or a non-loopback `OLLAMA_HOST`. `.streamlit/config.toml` now has `server.address="127.0.0.1"`, `enableCORS=true`, `enableXsrfProtection=true`, `gatherUsageStats=false`, and `browser.serverAddress`. | `test_launcher.py` (18). Includes an end-to-end launch: health OK, **zero `airgap.blocked` events** (so nothing, including checkip, even tried), no "External/Network URL", and listening on `127.0.0.1` only. A banner-probe test proves the config makes no IP lookups, with a negative control showing the old config does. |
+| 17 Egress counters | `netguard.status()` is the single source. The Security tiles, the attestation and the status bar render from **one snapshot per run**; the outbound probe now re-runs the page instead of drawing mid-page. `sendto`/`sendmsg` (UDP without `connect`) are now guarded. `0.0.0.0` and `""` are no longer permitted destinations (a bind-style `getaddrinfo(None)` is still allowed). AF_UNIX is treated as local IPC. Audit failures are counted and shown. The attestation text states exactly what is and isn't covered. | `test_egress.py` (5). Every blocked TCP/UDP/DNS attempt is counted **and** audited 1:1. Tiles, attestation and status bar are equal after the probe (AppTest). |
+| 2 Source viewer | New `core/preview.py`, with the contract inferred from `app.py`: `render(citation, passage)` and `describe(doc_id)`, plus `text_html()`. PDF: the cited page rendered with pypdfium2, the passage boxed via text-layer search; on scanned pages, via Tesseract word boxes. Multi-page citations pick the page that contains the passage. Images as-is. DOCX/XLSX/TXT/MD/CSV as text with `<mark>` (a sheet citation shows only that sheet). Files are resolved by name in `data/documents` / `data/uploads`, because the committed index stores paths from another machine. It never raises. | `test_preview.py` (23): every corpus file opens; highlight pixels actually drawn; scanned page located by OCR; unknown citations are errors, not crashes; **every "Open <DOC>" button path (pdf, scanned pdf, png, docx, xlsx) through the real app**. |
+| 16 Search-only mode | With no chat model (Ollama down, model not pulled, or the model dying mid-answer), the chat shows the top retrieved passages with citations under **"Search-only mode: AI answer unavailable"**. The Open buttons still work. Never cached; audited as `answer.search_only`. | `test_search_only.py` (5), including AppTest for the pre-check and mid-answer paths |
+| 15 Badges | New `core/status.py`. **Model:** green only if a configured chat model is installed and answers `/api/show` (cached 30 s); amber if Ollama is up but it isn't installed or doesn't answer; red if Ollama is down. The label shows the resolved model. **Air-gap:** green only if netguard's functions are actually installed on `socket` right now. **Approval gate:** green only if it's on and every code/file tool (`agent.SIDE_EFFECT_TOOLS`) requires approval. An amber model state adds a search-only notice. | `test_status_badges.py` (13) |
+| 18 Icon font | The broad `span`/`[class*="st-"]` font rule now excludes `[data-testid="stIconMaterial"]`, and an explicit `!important` rule restores "Material Symbols Rounded". Verified live: the computed font on the icons is Material Symbols and the font `loaded`; the expander chevrons and password eye render as glyphs. | `test_theme_icons.py` (3); 2 fail on the old CSS, and the third errors out because the old CSS has no icon rule at all |
+| 9 Plant Watch | The limit rule was taking the largest number on the first line containing "limit" (for the Limits sheet: the `2` in `CDU2-2026`) and treating limit definitions as readings. It now parses monitoring tables row by row, compares **numbers** with the alert/trip limits **from the same row**, uses "at or above" per SOP-CDU2-014 §4, reports the latest reading per tag, and de-duplicates across sheets. Real corpus: 5 bogus alarms become exactly **"P-2104B 9.6 mm/s is at or above its alert limit of 7.1 mm/s"**. | `test_plantwatch.py` (15): boundaries 7.09 / 7.1 / 7.11 / 10.99 / 11 / 11.0; numeric vs lexical; limits sheet yields nothing; continuation chunks; trend-sheet tags; real-corpus scan |
+| 10 Global mode | **Off by default** (`core/settings.py`, `data/settings.json`, changes audited). **Admin-only** to toggle and to use, enforced server-side in `globalfetch._require`, with every refusal audited. A **red "CONTROLLED EGRESS" banner** shows on every page while it's on. The fetcher is spawned with `-I`. SSRF fixes: redirects are no longer auto-followed (custom opener), every hop is re-validated, **DNS is pinned** between check and connect (rebinding refused), proxies are disabled, only ports 80/443 are allowed, and `ip.is_global` checks cover IPv4-mapped IPv6, CGNAT and metadata. | `test_global_mode.py` (35), including a real 302 to an internal server that is **never contacted**, and a DNS-rebinding refusal |
+| 19 Security claims | Every claim is now in `core/claims.py` with the test(s) that prove it. The page renders from it, with an "How each claim is tested" expander plus stated limits. Removed or reworded: "FAISS", "zero data leaves server", "fully air-gapped", "proven … incapable of an outbound connection", "Role-based access control (Admin/Operator/Employee)", and "Web access: ENABLED" (it's off by default). New tests were added for claims that had none: citation checking, the approval gate, the loopback-only model host, Global-mode isolation and admin-only pages. | `test_security_claims.py` (19): every evidence test exists; the page shows exactly these claims; no over-claims remain |
+| 8 Sandbox | Per-task workspace `data/sandbox/task_<id>/` (cwd, HOME, TEMP). **`core/sandbox_guard.py`** (`sys.addaudithook`), installed after the trusted libraries load and before the model's code runs: writes only in the workspace, reads only there or in the Python install; sockets, subprocess, os.system/exec/spawn, ctypes and winreg are refused. It works even when the call happens inside pandas/numpy/openpyxl. **Windows Job Object**: memory cap + one process + kill-on-close, assigned before the child is allowed to start (stdin handshake). The real interpreter is started directly with `__PYVENV_LAUNCHER__`, because the venv's `python.exe` launcher would otherwise spawn the interpreter uncapped. The import allowlist now applies to the model's own imports only, which fixes openpyxl/matplotlib/`np.loadtxt` failing on `_io`/`urllib.parse`. | `test_sandbox.py` (31): **pandas cannot read `C:\Windows\win.ini`**; **openpyxl cannot write outside the workspace** (file absent); legitimate xlsx/png/csv are written inside; tasks can't read each other's workspace; socket and subprocess reached via a library import (static check bypassed) are blocked; a 768 MB allocation is refused under a 256 MB cap; timeout; 18 guard-policy unit cases |
+| 13 .gitignore | Covers `data/*.db` (+ wal/shm/journal), `data/*.bak`, `data/logs/`, `data/index/`, `data/generated/`, `data/uploads/`, `data/sandbox/`, `data/settings.json`, `data/_reset_backups/`. The corpus and eval set stay tracked. | `test_repo_hygiene.py` (+2) |
+| 14 demo_reset | New `scripts/demo_reset.py`: refuses without a real `ADMIN_PASSWORD`; moves (never deletes) runtime data to `data/_reset_backups/<ts>/`; rebuilds the index from `data/documents` and fails loudly on any file; requires the scanned docs to OCR; seeds admin; starts a fresh audit chain; prints READY / NOT READY (exit 0/1). If a DB is locked (app still running) it rolls back and exits 4. | `test_demo_reset.py` (6), including a corrupt PDF → NOT READY and a locked DB → full rollback |
+
+**Test suite: 243 passed** (was 68 after pass 1), ~2 min 20 s, no LLM needed.
+
+**Golden retrieval eval** (`scripts/eval_retrieval.py`, fresh index with OCR + nomic embeddings): **13/15** all required docs, **15/15** at least one, **28/29** facts in context, search median 0.03 s. This is unchanged from pass 1; no retrieval code changed.
+
+**Live run** (`demo_reset.py` → `launch.py` on a throwaway data dir, in the browser):
+- The reset reports READY, with one WARN: no chat model pulled.
+- The server listens only on `127.0.0.1` and prints a single URL.
+- The model badge is amber "not installed", with the search-only notice.
+- A question returned cited passages from the scanned handover log. "Open SHL-2026-08-27" showed the page with the passage boxed ("passage located").
+- Icons render as glyphs.
+- After the outbound probe, the tile and the status bar both read 2 blocked.
+
+**To untrack the runtime data that's still committed** (run it yourself; nothing was removed from the index):
+
+```
+git rm -r --cached data/chats.db data/generated data/index data/logs
+```
+
+### Still open after pass 2
+- **R2 router:** there is no per-task model routing or model registry.
+- **No LLM run yet:**
+  - agent answers, native tool calling, answer-level golden eval, approval flow with a real model, Global answer quality;
+  - vision on the P&ID with a configured fallback model (OCR alone recovers 2 tags);
+  - `build_index(allow_vision=False)` is hard-coded in the UI path, so vision can't be used from the app.
+- **Plant Watch, other rules:** duplicate "91 days overdue" findings (two chunks of one table), an "expired certification" hit on the INC evidence section, and `blocked_work` taking the largest number on a line as the lead time. Only the limit rule was rewritten.
+- **Bugs 9–13 from §7:** stale `last_citations` across questions; the answer cache is shared across users; "Files produced" is shared across users; multiple native tool calls; VRAM thrash between the embed and chat models.
+- **Roles:** operator and employee are identical, and any approved user can approve code/file tools.
+- **History:** the old `accounts.db` hashes remain in git history.
+- **Deprecations:** Streamlit warns that `use_container_width` is deprecated (it still works in 1.64).
 
 ---
 
@@ -201,11 +246,11 @@ flowchart LR
 
 | # | Where | What | Severity for an air-gapped demo |
 |---|---|---|---|
-| 1 | Streamlit `bootstrap._print_url` → `net_util.get_external_ip()` | HTTP GET `checkip.amazonaws.com` on every start (because `server.headless=true` and no `server.address`). Also UDP `connect(8.8.8.8)` to find the LAN IP. Both run **before** `netguard.install()`, so the "0 blocked" counter never sees them. | **High.** A judge with Wireshark sees it. Fix: set `server.address = "127.0.0.1"` or `browser.serverAddress` in `.streamlit/config.toml`. |
-| 2 | Global mode (`core/globalfetch.py` → `services/fetcher.py`) | Real outbound HTTP by design, from an unguarded child process | **High** if Global mode is shown as part of an "air-gapped" product. Needs a config kill-switch that defaults to off. |
+| 1 | Streamlit `bootstrap._print_url` → `net_util.get_external_ip()` | HTTP GET `checkip.amazonaws.com` on every start (because `server.headless=true` and no `server.address`). Also UDP `connect(8.8.8.8)` to find the LAN IP. Both run **before** `netguard.install()`, so the "0 blocked" counter never sees them. | ✅ Fixed in pass 2: `server.address="127.0.0.1"` means no lookup at all, and `launch.py` installs the guard before Streamlit loads, so any attempt would be blocked and audited. Verified end to end: zero blocked attempts on startup. |
+| 2 | Global mode (`core/globalfetch.py` → `services/fetcher.py`) | Real outbound HTTP by design, from an unguarded child process | ✅ Pass 2: off by default, admin-only, red CONTROLLED EGRESS banner, every fetch audited. |
 | 3 | Ollama desktop app (Windows tray, auto-started at login and auto-restarts the server) | Background update checks to ollama.com | Medium. For the demo, quit the tray app and run `ollama serve` headless, or block `ollama*.exe` outbound in Windows Firewall. |
 | 4 | `core/llm.py:pull_model` | `/api/pull` downloads from the internet | Low (never called), but it is a live capability |
-| 5 | Sandbox child | netguard is not installed there. Only the import hook and the static check stop `socket`/`urllib`. | Medium. There's no OS-level control. |
+| 5 | Sandbox child | netguard is not installed there. Only the import hook and the static check stop `socket`/`urllib`. | ✅ Pass 2: audit-hook guard refuses sockets in the child, plus the Job Object one-process limit. Still no OS firewall. |
 | — | Browser assets, Google Fonts, next/font | None found. `theme.py` uses system fonts. There is no Node frontend. | ✅ |
 | — | Telemetry | `gatherUsageStats=false` ✅. No posthog, sentry, segment, chromadb or LangSmith. | ✅ |
 | — | HF hub / PaddleOCR / docling / unstructured / runtime pip or npm | None used. OCR is Tesseract, models come from Ollama. | ✅ (no `HF_HUB_OFFLINE` needed today) |
@@ -225,14 +270,14 @@ subprocesses or other processes. The README states this honestly.
 | Hybrid retrieval with tag boosting | Works |
 | Citation verification + inline "unverified" marks | Works, but lenient (see bug 10) |
 | Answer cache (exact + similar) | Works. Shared across all users and chats. |
-| Source viewer with highlighted passage | **Missing** (crashes) |
-| Plant Watch + conflict scan | Runs, produces false and duplicate alarms |
+| Source viewer with highlighted passage | ✅ Works (pass 2): PDF pages boxed, scans via OCR, DOCX/XLSX/TXT as marked text, images as-is |
+| Plant Watch + conflict scan | Limit rule fixed (pass 2); the other rules still produce duplicates and one dubious hit |
 | Corpus page: upload + rebuild index + tag table | Works. Vision is off during rebuild (`allow_vision=False`). |
 | Security page: sandbox self-test, outbound test, attestation, audit export | Works |
-| Security page: tamper demo | **Broken** (no-op) |
-| Global mode: URL fetch + answer from sources | Works, but goes online by design and has the SSRF gaps in §8 |
+| Security page: tamper demo | ✅ Works (pass 1) |
+| Global mode: URL fetch + answer from sources | Off by default, admin-only, bannered; SSRF fixed (pass 2) |
 | Deliverables: DOCX, XLSX (+ chart), PPTX, PNG chart | Work |
-| Deliverables: PDF | Broken on a clean install (reportlab) |
+| Deliverables: PDF | ✅ Works (pass 1) |
 | Synthetic corpus generator | Present (not re-run) |
 | Eval harness for `data/eval/golden_questions.json` | **Missing** (no runner) |
 
@@ -242,7 +287,7 @@ subprocesses or other processes. The README states this honestly.
 
 | # | Requirement (SIH26117) | File(s) | Status | How to demo today |
 |---|---|---|---|---|
-| R1 | Air-gapped, local open-weight models | `config.py`, `core/llm.py`, `core/netguard.py` | **Partial.** Models are local via Ollama (Qwen2.5 Apache-2.0, nomic, moondream). Leaks: Streamlit checkip at startup, Global mode, Ollama updater. | Security page → "Attempt an outbound connection" + Attestation. Pull the network cable first. |
+| R1 | Air-gapped, local open-weight models | `config.py`, `core/llm.py`, `core/netguard.py` | **Mostly done.** Models are local via Ollama. The Streamlit startup leak is fixed and Global mode is off/admin-only (pass 2). Remaining: the Ollama tray updater (use headless `ollama serve` or a firewall rule). | Security page → "Attempt an outbound connection" + Attestation. Pull the network cable first. |
 | R2 | Router holding several models, picks per task, accepts new models without redesign | `config.py` (`CHAT_MODEL`, `*_FALLBACKS`), `llm.resolve_model()` | **Missing.** There are three fixed roles (chat, embed, vision) with first-available fallback. No task→model routing, no registry, no per-task policy. Adding a model means editing `config.py` lists. | Not demoable. At most, show the masthead model pill. |
 | R3 | Agent loop plans multi-step work, calls local tools, iterates | `agent.py` | **Partial.** Iterative ReAct-style loop (≤8 steps, one tool per turn), no explicit plan. Tools: KB search, equipment dossier, list docs/tags, sandboxed Python, generate docx/pdf/pptx, xlsx, chart. | Chat: "Plot P-2104B vibration vs alert limit and give me a workbook", then approve each gated step. Expand "How this answer was reached". |
 | R3a | Tool: file read/write | none | **Missing.** There's no file tool. Writes happen only through generators, and the sandbox can't read inputs (by design). | none |
@@ -251,13 +296,13 @@ subprocesses or other processes. The README states this honestly.
 | R3d | Tool: internal doc search | `core/kb.py`, `agent._tool_search_kb` | **Done** | Any chat question. Watch the trace. |
 | R4 | Multimodal ingestion: scanned PDFs | `extract.extract_pdf` (<90 chars/page → pypdfium2 render → Tesseract) | **Done in code, verified.** OCR recovers the handover log's key facts. The committed index still has 0 chunks for it, so rebuild before the demo (after fixing `.gitattributes`). | Set `SIH_TESSERACT_CMD`, Corpus → Rebuild index, then ask "What did the night shift handover log on 27 Aug record about P-2104B?" |
 | R4b | Handwriting | none dedicated | **Missing.** Tesseract is poor on handwriting. The vision model is only used if `allow_vision=True`, which the UI never passes. | none |
-| R4c | Engineering drawings | `extract.extract_image`, `llm.describe_image` | **Partial.** OCR alone recovers only 2 tags from the P&ID. Vision is disabled in the UI rebuild path and untested. No symbol or tag understanding. | Not demoable well yet |
+| R4c | Engineering drawings | `extract.extract_image`, `llm.describe_image` | **Partial.** Only OCR on the P&ID PNG (2 tags). The source viewer shows the drawing (pass 2). Vision is disabled in the UI rebuild path and untested. No symbol or tag understanding. | Open PID-CDU2-003 from a search-only answer |
 | R4d | Photos | same as R4c | **Partial.** Only via vision if enabled. There's no chat-time "attach an image" flow. | none |
 | R5 | Retrieval grounding on org docs | `core/kb.py`, `core/citecheck.py`, `agent._system_prompt` | **Done** (hybrid + tag boost + mechanical cite check). Caveat: bug 10. | Ask "What is the alert limit for P-2104B vs P-2104A?" |
 | R6 | Real deliverables: DOCX/XLSX/PPTX | `core/outputs.py`, agent tools | **Done**. PDF works as of pass 1; all 5 formats are covered by tests/test_outputs.py. | "Make a 1-page Word report / a briefing deck on P-2104B return to service" |
 | R6b | Working code as a deliverable | `core/sandbox.py` | **Partial.** Code runs and is shown in the approval card, but it is never saved or exported as a `.py` or notebook. | Approval card shows the code |
 | R6c | Calculations with steps shown | `sandbox` + approval card | **Partial.** The code is visible before running. The result shows only `Computed: <result>` in the trace. There's no step-by-step calc sheet in the answer or deliverable, and nothing forces the LLM to use the sandbox (prompt only). | none |
-| R7 | Visible proof nothing leaves the machine | `netguard.py`, Security page, title block "Egress", `audit.py` | **Partial.** Good in-process proof and attestation. Undermined by the startup leak (not counted), the tamper demo no-op, and missing query/login audit events. | Security page |
+| R7 | Visible proof nothing leaves the machine | `netguard.py`, Security page, title block "Egress", `audit.py` | **Done for this process.** Guard installed before Streamlit; tiles, attestation and status bar agree; the tamper drill works; every claim is test-backed (passes 1+2). The limits are stated on the page. | `python launch.py`, then Security → "Attempt an outbound connection", "Tamper with a copy and verify", and the "How each claim is tested" expander |
 | R8 | Every action logged (our rule) | `core/audit.py` callers | **Mostly done (pass 1).** Questions, logins/failed logins/logouts, cache hits, uploads, source views and named approvals are logged. Still not logged: individual LLM calls, Plant Watch "Ask about this" clicks as a separate event, and file downloads. | Admin → Activity / Audit Logs |
 
 ---
@@ -267,23 +312,23 @@ subprocesses or other processes. The README states this honestly.
 | # | Risk | Bug | Location | Repro |
 |---|---|---|---|---|
 | 0 | ✅ Fixed (pass 1) | On any Windows clone, `* text=auto` converts 6 reportlab PDFs to CRLF. `INC-2026-0042` (the narrative centre of the demo) becomes unparseable, and the first "Rebuild index" silently drops it (0 chunks, the error shows only in per-doc notes). | `.gitattributes` | `git ls-files --eol data/documents/`, then rebuild |
-| 1 | 🔴 Critical | Clicking any "Open <DOC>" citation button crashes the page with AttributeError. The source viewer module was overwritten by a plantwatch copy. | `app.py:545-549`, `core/preview.py` | Ask any cited question, click "Open …" |
+| 1 | ✅ Fixed (pass 2) | Clicking any "Open <DOC>" citation button crashes the page with AttributeError. The source viewer module was overwritten by a plantwatch copy. | `app.py:545-549`, `core/preview.py` | Ask any cited question, click "Open …" |
 | 2 | ✅ Fixed (pass 1) | The tamper demo can't tamper. It shows an error box that says "Chain intact". | `app.py:808` (compact-JSON needle vs spaced JSON in `audit.py:619`) | Security → Break the chain → Tamper |
 | 3 | ✅ Fixed (pass 1) | A fresh clone can't sign in. The committed `accounts.db` has an admin with an unknown password, so `ADMIN_PASSWORD` is ignored. | `data/accounts.db`, `app.py:68-71`, `accounts.init` | Follow the README |
-| 4 | 🔴 High | Streamlit phones `checkip.amazonaws.com` at startup, before netguard, and the egress counter shows 0 | `.streamlit/config.toml` | Start the app with a packet capture running |
+| 4 | ✅ Fixed (pass 2) | Streamlit phones `checkip.amazonaws.com` at startup, before netguard, and the egress counter shows 0 | `.streamlit/config.toml` | Start the app with a packet capture running |
 | 5 | 🔴 High | Scanned handover log and P&ID have 0 chunks in the shipped index. The multimodal story and golden q "night shift handover" fail. | `data/index/*`, `kb.build_index(allow_vision=False)` | Corpus page: 11 docs, not 13 |
 | 6 | ✅ Fixed (pass 1) | PDF deliverable fails on a clean install | `requirements.txt` (reportlab, pypdf) | Ask for a PDF report |
-| 7 | 🟠 High | Plant Watch shows false alarms ("4.5 above the 2 limit") and conflicts shows 5 duplicate identical findings. Judges will read these. | `plantwatch._rule_limit_breach`, `conflicts.check_restriction_conflicts` | Watch → Run scan |
+| 7 | ✅ Limit alarms fixed (pass 2); other rules still noisy | Plant Watch shows false alarms ("4.5 above the 2 limit") and conflicts shows 5 duplicate identical findings. Judges will read these. | `plantwatch._rule_limit_breach`, `conflicts.check_restriction_conflicts` | Watch → Run scan |
 | 8 | ✅ Fixed (pass 1) | Any audit record > 8 KB permanently breaks the chain. A long `generate_document` payload (logged in full in `agent.approval_requested` / `tool_used`) can trigger it. | `audit._last_record` (8 KB tail) | Log a 9 KB payload, then log again |
 | 9 | 🟠 Medium | `Agent.last_citations` is never reset between questions. Old sources count as "verified" and get stamped onto later documents' provenance. | `agent.py:334,383`, `app.py:334` | Ask about doc A, then doc B, then cite A |
 | 10 | 🟠 Medium | Answer cache is global. User X gets user Y's cached answer. A cached reply bypasses the agent, so the follow-up has no context. (Cache hits are now audited, as of pass 1.) | `app.py:488-495`, `core/answercache.py` | Ask the same question as two users |
 | 11 | 🟠 Medium | "Files produced" lists every user's generated files (and committed old ones) | `app.py:523`, `outputs.list_generated` | Log in as anyone |
 | 12 | 🟡 Medium | If the model emits several native `tool_calls`, only the first runs, but all are recorded in history, so the next turn has unanswered calls | `agent.py:443-454` | Model-dependent |
 | 13 | 🟡 Medium | Sequential VRAM loading unloads the embed model on every `chat()` call, so every search reloads nomic (thrash) | `llm.use_model` + `kb._dense` | Watch `/api/ps` during a multi-step question |
-| 14 | 🟡 Low | Material icons render as ligature text | `ui/theme.py` font-family overrides | Sidebar collapse arrow, password eye |
+| 14 | ✅ Fixed (pass 2) | Material icons render as ligature text | `ui/theme.py` font-family overrides | Sidebar collapse arrow, password eye |
 | 15 | 🟡 Low | First sign-in click failed with the correct password (seen once) | `app.py:93-102` | Type both fields, click immediately |
 | 16 | 🟡 Low | Committed chats show up in a new admin's "Recent Chats" | `data/chats.db` | Log in as admin |
-| 18 | 🟡 Low | The Tesseract path is read from `SIH_TESSERACT_CMD` (+ Program Files guesses). The team convention should be `TESSERACT_CMD`: rename it in `config.py:87` (keep the old name as a fallback) and document it. | `config.py` | none |
+| 18 | 🟡 Low (kept by decision) | The Tesseract path is read from `SIH_TESSERACT_CMD` (+ Program Files guesses). The team convention should be `TESSERACT_CMD`: rename it in `config.py:87` (keep the old name as a fallback) and document it. | `config.py` | none |
 | 19 | 🟡 Low | OCR text skips boilerplate stripping (banner lines land in chunks). OCR tag noise creates false tags (`SHL-2026-08`). | `extract.extract_pdf`, `chunker.find_tags` | Rebuild with OCR |
 | 17 | ✅ Fixed (pass 1), partly | `gitignore` has no leading dot, so all runtime state, DBs, the audit log and generated files are committed | `/gitignore` | `git check-ignore data/accounts.db` → not ignored |
 
@@ -291,13 +336,13 @@ subprocesses or other processes. The README states this honestly.
 
 ## 8. Security gaps
 
-1. **Network exposure.** Streamlit binds `0.0.0.0`/`::` with `enableCORS=false`, and Streamlit accepts WebSockets from any origin. Anyone on the LAN (or a malicious web page, via cross-site WebSocket) can reach the app. Bind to `127.0.0.1` or set `server.allowedHosts`/`corsAllowedOrigins`.
-2. **Sandbox file escapes (verified).**
+1. ✅ **(Fixed in pass 2: loopback only, CORS + XSRF on, enforced by the launcher.)** **Network exposure.** Streamlit binds `0.0.0.0`/`::` with `enableCORS=false`, and Streamlit accepts WebSockets from any origin. Anyone on the LAN (or a malicious web page, via cross-site WebSocket) can reach the app. Bind to `127.0.0.1` or set `server.allowedHosts`/`corsAllowedOrigins`.
+2. ✅ **(Fixed in pass 2: audit-hook guard, per-task workspace, Job Object memory cap + no child processes.)** **Sandbox file escapes (verified).**
    - Arbitrary read via `pandas.read_*` and `np.load`. Reads are unguarded and the static check only forbids `open()`.
    - Arbitrary write via openpyxl/zipfile, which use `io.open` and bypass the patched `builtins.open`.
    - No memory cap on Windows, so a memory bomb can freeze the demo laptop.
    - No OS-level network isolation in the child.
-3. **Fetcher SSRF bypass.** `urllib.request.urlopen` follows redirects automatically (HTTPRedirectHandler), so the "re-validate every hop" logic never runs: a public URL can 302 to `169.254.169.254` or `127.0.0.1:11434`. There's also a DNS-rebinding TOCTOU between `_check_host` and `urlopen`.
+3. ✅ **(Fixed in pass 2: no auto-redirects, per-hop validation, pinned DNS, no proxies, ports 80/443.)** **Fetcher SSRF bypass.** `urllib.request.urlopen` follows redirects automatically (HTTPRedirectHandler), so the "re-validate every hop" logic never runs: a public URL can 302 to `169.254.169.254` or `127.0.0.1:11434`. There's also a DNS-rebinding TOCTOU between `_check_host` and `urlopen`.
 4. **RBAC is cosmetic.** Operator and employee are identical. Any approved user can approve code execution and file writes. There are no per-role tool limits. (Approvals now record the approving username, as of pass 1.)
 5. **Cross-user data leakage.** Shared answer cache, shared generated-files list, and a single `GENERATED` folder served to everyone.
 6. **Auth hardening.** 6-char minimum user password and no lockout or rate limit. (Login success/failure is audited, and the admin password must be 8+ non-default characters, as of pass 1.)
