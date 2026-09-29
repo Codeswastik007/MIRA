@@ -1,0 +1,308 @@
+# STATE.md — MIRA repo audit (SIH26117 / MRPL)
+
+_Audited 2026-09-29 at commit `639e27c`. No application code was changed.
+Everything was run from a scratch copy so tracked `data/` files stayed clean.
+Environment: Windows 11, Python 3.14.7, fresh `.venv` from `requirements.txt`,
+Ollama 0.34.4 with `nomic-embed-text` only, Tesseract 5.4.0 (passed via the
+existing `SIH_TESSERACT_CMD` env var).
+**Not yet run: anything that needs `qwen2.5:7b-instruct` or a vision model**
+(the models are being downloaded separately). See §3b._
+
+### TL;DR — fix before any demo
+1. **Windows checkout corrupts the central incident report PDF** (`.gitattributes` `* text=auto`). A rebuild silently drops it from the index.
+2. **Source viewer crashes** (`core/preview.py` is a copy of plantwatch.py).
+3. **Tamper demo is a no-op**: it shows "Chain intact" after "editing".
+4. **Fresh clone can't log in**: the committed `accounts.db` ignores `ADMIN_PASSWORD`.
+5. **Streamlit phones `checkip.amazonaws.com` at startup**, before netguard.
+6. **PDF output fails**: `reportlab` is missing from requirements.
+7. **R2 (multi-model router) doesn't exist.**
+
+---
+
+## 1. Repo map
+
+```
+MIRA/
+├── app.py              Streamlit entrypoint (960 lines): auth gate, 5 pages, approval UI
+├── agent.py            Agent loop + 8 tool schemas + approval gate (615)
+├── config.py           All knobs: models, paths, limits, allow-lists (166)
+├── core/
+│   ├── llm.py          Only Ollama client: chat/tools/embed/vision/VRAM unload
+│   ├── netguard.py     socket.connect / getaddrinfo monkey-patch (loopback only)
+│   ├── kb.py           Hybrid retrieval: numpy cosine + hand-rolled BM25 + tag boost, RRF
+│   ├── extract.py      PDF (pdfplumber → OCR → vision), DOCX, XLSX, image, CSV, TXT
+│   ├── chunker.py      Section-aware chunking, tag extraction, OCR tag repair
+│   ├── sandbox.py      AST allow-list + subprocess runner for model code
+│   ├── outputs.py      DOCX / XLSX / PPTX / PDF / PNG generators + provenance block
+│   ├── audit.py        SHA-256 hash-chained JSONL log
+│   ├── citecheck.py    Mechanical citation verification
+│   ├── plantwatch.py   5 regex rules over kb.search → proactive findings
+│   ├── conflicts.py    Restriction-vs-schedule and revision-ambiguity checks
+│   ├── preview.py      ⚠ byte-identical copy of plantwatch.py (source viewer missing)
+│   ├── accounts.py     SQLite users, bcrypt, roles, approval workflow
+│   ├── chatstore.py    SQLite chats/messages/global sources
+│   ├── answercache.py  Index-fingerprinted Q→A cache (exact + embedding-similar)
+│   └── globalfetch.py  Global mode: spawn fetcher, answer from fetched text
+├── services/fetcher.py Stand-alone urllib fetcher with SSRF checks (goes ONLINE)
+├── ui/theme.py         All CSS/HTML components (no external assets)
+├── scripts/            Synthetic corpus generator (make_corpus.py + 4 builders)
+├── data/               Committed runtime state: 13-doc corpus, index, DBs, audit log, generated files
+├── gitignore           ⚠ missing leading dot, so it is NOT active
+├── golden_questions.json  stale placeholder (real set is data/eval/golden_questions.json)
+└── requirements.txt    missing reportlab and pypdf
+```
+
+**Services and ports**
+
+| Process | Port | Start | Notes |
+|---|---|---|---|
+| Streamlit app (UI + agent + all core logic, one process) | 8501 (default) | `streamlit run app.py` | Binds `0.0.0.0` and `::`, CORS off |
+| Ollama | 11434 (loopback) | `ollama serve` | chat `qwen2.5:7b-instruct`, embed `nomic-embed-text`, vision `moondream` |
+| Sandbox child | none | spawned per `run_python_calculation` | `python -I`, no netguard |
+| Fetcher child | none (outbound 80/443) | spawned per Global-mode "Add Source" | the only thing designed to go online |
+
+There is no separate backend, no Node frontend and no Docker setup. The "frontend" is Streamlit.
+
+**Dependencies**: streamlit, bcrypt, pdfplumber (brings pypdfium2), pymupdf
+(installed but never imported), pillow, pytesseract, pandas, numpy,
+python-docx, openpyxl, python-pptx, matplotlib, requests. **Used but not
+listed:** `reportlab` (PDF output + corpus scripts) and `pypdf` (OCR raster
+fallback). Needed on the system: Ollama and Tesseract.
+
+---
+
+## 2. Architecture
+
+```mermaid
+flowchart LR
+  subgraph Browser
+    UI[Streamlit client]
+  end
+  subgraph AppProc["Streamlit process (netguard installed on first page load)"]
+    APP[app.py<br/>auth, pages, approval UI]
+    AG[agent.py<br/>tool loop, max 8 steps]
+    KB[core/kb.py<br/>dense+BM25+tag RRF]
+    EX[core/extract.py + chunker.py]
+    OUT[core/outputs.py<br/>docx/xlsx/pptx/pdf/png]
+    CC[core/citecheck.py]
+    PW[core/plantwatch.py + conflicts.py]
+    AU[(core/audit.py<br/>audit_chain.jsonl)]
+    NG[core/netguard.py]
+    DB[(accounts.db / chats.db)]
+    AC[(answer_cache.json)]
+    GF[core/globalfetch.py]
+  end
+  subgraph Children["Child processes (NOT guarded by netguard)"]
+    SB[sandbox runner<br/>python -I]
+    FE[services/fetcher.py]
+  end
+  OL[(Ollama :11434<br/>qwen2.5 7B / nomic-embed / moondream)]
+  TS[(Tesseract)]
+  NET{{Internet}}
+
+  UI <-->|websocket| APP
+  APP --> AG --> KB
+  AG -->|approval-gated| SB
+  AG -->|approval-gated| OUT
+  APP --> CC & PW & DB & AC
+  KB --> EX --> TS
+  AG & KB & EX & GF -->|HTTP loopback| OL
+  APP & AG & OUT & PW & GF --> AU
+  NG -.blocks non-loopback.-> NET
+  GF --> FE -->|Global mode only| NET
+  APP -. "startup: checkip.amazonaws.com (before netguard)" .-> NET
+```
+
+---
+
+## 3. What I ran and what happened
+
+| Part | Result | Evidence / exact error |
+|---|---|---|
+| `pip install -r requirements.txt` (py3.14) | ✅ installs | pandas 3.0.6, numpy 2.5.3, streamlit 1.64.0 |
+| Import every module | ✅ 3.5 s | none |
+| `streamlit run app.py` | ✅ starts, ⚠ leaks | Log prints `External URL: http://104.28.222.180:8599`. Streamlit fetched `checkip.amazonaws.com` before netguard was installed. Listens on `0.0.0.0:8599` and `[::]:8599`. |
+| Login with `ADMIN_PASSWORD` on the committed DB | ❌ | The committed `data/accounts.db` already contains `admin` (unknown password) and pending user `swas47`, so the bootstrap never runs. It only worked after I deleted the DB. The first click of Sign in then failed with the correct password, and the second worked. |
+| Chat page with Ollama down | ✅ degrades | Red banner `WinError 10061`. Each rerun waits ~2 s per failed Ollama call. |
+| Security → "Tamper, verify, restore" | ❌ **demo-breaking** | Shows `After editing one byte: Chain intact. 70 records verified`. The code looks for `"actor":"system"`, but records are written as `"actor": "system"` (with a space), so nothing is edited. |
+| Security → outbound test / `netguard.self_test()` | ✅ | TCP to 1.1.1.1 and DNS for example.com are both blocked in-process |
+| `sandbox.self_test()` | ✅ 9 of 9 as expected (9.7 s) | none |
+| Sandbox escape probes (mine) | ❌ | openpyxl `wb.save('<outside path>')` **wrote the file outside the sandbox**. `pd.read_csv('../../config.py')` **read an arbitrary file**. `np.loadtxt` failed with `ImportError: Sandbox: importing 'urllib.parse' is not permitted` (the hook also breaks legitimate numpy calls). |
+| `audit.verify()` on committed log | ✅ 54 records | Max line 1014 B |
+| Audit record > 8 KB (mine) | ❌ | After logging one 9 KB record: `Record 1 does not link to the previous record`. `_last_record()` only reads the last 8 KB, so the next record restarts at seq 1 and GENESIS, and the chain is broken for good. |
+| `kb.search` without Ollama | ✅ BM25 + tag only, 2.4 s | The dense leg silently fails (~2 s connect timeout) |
+| Committed index | ⚠ 11 of 13 docs | `SHL-2026-08-27` (scanned PDF): `OCR produced almost nothing (0 chars)`. `PID-CDU2-003` (P&ID PNG): `No text recovered from image`. It was built without Tesseract or a vision model. |
+| Rebuild index from a Windows checkout | ❌ **drops the incident report** | `INC-2026-0042`: `PdfminerException: Unexpected EOF`, 0 chunks. `git ls-files --eol` shows 6 reportlab PDFs as `i/lf w/crlf attr/text=auto`: git treats them as text and adds CRs on checkout, which breaks xref offsets. The committed blob parses fine (3 pages, 8403 chars). The other 5 PDFs survive by luck. Fix: `*.pdf binary` (and `*.png`, `*.xlsx`, `*.docx`, `*.npy` binary) + `git add --renormalize .`. |
+| OCR, scanned handover log (Tesseract 5.4) | ✅ 1.8–4.5 s | 1476 chars, 2 chunks. Tags P-2104A/B and C-2101 found. Golden facts `9.4` and `Plan 52` are present. OCR noise: "Infonned", "ojl mist", "flash zore", a spurious tag `SHL-2026-08`. The `CONFIDENTIAL…` banner isn't stripped (boilerplate removal skips OCR text). |
+| OCR, P&ID drawing | ⚠ 0.9 s, poor | 584 chars of mostly garbled labels ("TEZIOT 118 deg CRUUE OUT"). Only `PSV-2141` and `E-2107` recovered. `P-2104A/B` and `C-2101` are missing. Drawings need the vision model. |
+| Rebuild with OCR + embeddings (intact INC PDF) | ✅ 11.6 s, 13 of 13 docs, 89 chunks | Cold nomic load dominated a first run (24 s) |
+| Retrieval eval (my script over `data/eval/golden_questions.json`, k=8) | ✅ | **All required docs retrieved: 13/15. At least one: 15/15. Expected facts present in retrieved text: 28/29.** Misses: "what is blocking the seal upgrade" (no SC-2026-11, SPR-ROT-001) and "every document that mentions P-2104B" (no SOP-CDU2-014). Warm search: median 0.04 s, max 0.06 s. With the corrupted INC PDF, all-docs recall drops to 11/15. |
+| `plantwatch.scan()` | ⚠ runs (0.9 s warm; 10 s with embed model cold or Ollama down), wrong output | 10 alarms, including **false** ones: `Reading 4.5 is above the 2 limit`, `Reading 11 is above the 4 limit`. The first number on any line containing "limit" is treated as the limit. |
+| `conflicts.scan()` | ⚠ 16–27 s cold, 5 identical findings | `Scheduled work falls inside an active restriction window` ×5 on the committed index. On a full rebuild: 12 alarms + 1 caution. |
+| DOCX / PPTX / XLSX / PNG generation | ✅ 0.5–1.1 s | The first chart took 13.4 s (matplotlib font-cache build) |
+| PDF generation | ❌ | `ModuleNotFoundError: No module named 'reportlab'` |
+| Source viewer ("Open <DOC>" button under every cited answer) | ❌ **crashes** | `app.py:545` calls `preview.render` / `preview.describe`, which don't exist. `core/preview.py` is byte-identical to `plantwatch.py`, and the `.pyc` in commit `5e06692` is the same copy, so the original can't be recovered. |
+| Frontend network | ✅ | The browser made zero non-origin requests. The Material Symbols font shows `unloaded`, so icons render as text (`keyboard_double_arrow_left`, `visibility`) because `ui/theme.py` forces the sans font onto icon spans. |
+| Live LLM / vision | not run | see §3b |
+
+### 3b. Live model run: what's done and what's pending
+
+| Item | Status |
+|---|---|
+| Embeddings (`nomic-embed-text`) | ✅ 768-d. The first call took 56 s, measured while a 4.7 GB download was saturating the machine. Re-measure. |
+| Dense + BM25 + tag retrieval | ✅ (eval above) |
+| `qwen2.5:7b-instruct` chat + native tool calling (`llm.supports_native_tools`) | ⏳ **not run.** Model not downloaded yet. |
+| Agent end-to-end over the 15 golden questions (answer text + citecheck) | ⏳ not run. No eval runner exists, so one needs writing. |
+| Approval gate + generate docx/xlsx/pptx via agent | ⏳ not run (the generators themselves pass) |
+| Global-mode answer | ⏳ not run |
+| Vision on P&ID / scanned log | ⏳ **not run.** Per your instruction, not moondream. Test with a configured fallback (`qwen2.5vl:7b`, `llava:7b` or `minicpm-v`). Also note vision is unreachable from the UI (`build_index(allow_vision=False)`). |
+| Cold-start latency, tokens/s, VRAM (`llm.benchmark`) | ⏳ not run |
+| Source viewer crash, reproduced in the UI | ⏳ Needs a cited answer. Confirmed statically: `preview.render`/`describe` don't exist. |
+
+---
+
+## 4. Air-gap audit (hidden network calls)
+
+| # | Where | What | Severity for an air-gapped demo |
+|---|---|---|---|
+| 1 | Streamlit `bootstrap._print_url` → `net_util.get_external_ip()` | HTTP GET `checkip.amazonaws.com` on every start (because `server.headless=true` and no `server.address`). Also UDP `connect(8.8.8.8)` to find the LAN IP. Both run **before** `netguard.install()`, so the "0 blocked" counter never sees them. | **High.** A judge with Wireshark sees it. Fix: set `server.address = "127.0.0.1"` or `browser.serverAddress` in `.streamlit/config.toml`. |
+| 2 | Global mode (`core/globalfetch.py` → `services/fetcher.py`) | Real outbound HTTP by design, from an unguarded child process | **High** if Global mode is shown as part of an "air-gapped" product. Needs a config kill-switch that defaults to off. |
+| 3 | Ollama desktop app (Windows tray, auto-started at login and auto-restarts the server) | Background update checks to ollama.com | Medium. For the demo, quit the tray app and run `ollama serve` headless, or block `ollama*.exe` outbound in Windows Firewall. |
+| 4 | `core/llm.py:pull_model` | `/api/pull` downloads from the internet | Low (never called), but it is a live capability |
+| 5 | Sandbox child | netguard is not installed there. Only the import hook and the static check stop `socket`/`urllib`. | Medium. There's no OS-level control. |
+| — | Browser assets, Google Fonts, next/font | None found. `theme.py` uses system fonts. There is no Node frontend. | ✅ |
+| — | Telemetry | `gatherUsageStats=false` ✅. No posthog, sentry, segment, chromadb or LangSmith. | ✅ |
+| — | HF hub / PaddleOCR / docling / unstructured / runtime pip or npm | None used. OCR is Tesseract, models come from Ollama. | ✅ (no `HF_HUB_OFFLINE` needed today) |
+
+Also note: netguard is in-process monkey-patching. It doesn't cover `ctypes`,
+subprocesses or other processes. The README states this honestly.
+
+---
+
+## 5. Feature inventory
+
+| Feature | State |
+|---|---|
+| Login / register / admin approval / roles | Works. Roles are cosmetic: operator and employee have identical rights. |
+| Private chat with tool-calling agent | Works in code (live verification pending, §3b) |
+| Approval gate for code and file tools | Works (the UI shows the exact args or code) |
+| Hybrid retrieval with tag boosting | Works |
+| Citation verification + inline "unverified" marks | Works, but lenient (see bug 10) |
+| Answer cache (exact + similar) | Works. Shared across all users and chats. |
+| Source viewer with highlighted passage | **Missing** (crashes) |
+| Plant Watch + conflict scan | Runs, produces false and duplicate alarms |
+| Corpus page: upload + rebuild index + tag table | Works. Vision is off during rebuild (`allow_vision=False`). |
+| Security page: sandbox self-test, outbound test, attestation, audit export | Works |
+| Security page: tamper demo | **Broken** (no-op) |
+| Global mode: URL fetch + answer from sources | Works, but goes online by design and has the SSRF gaps in §8 |
+| Deliverables: DOCX, XLSX (+ chart), PPTX, PNG chart | Work |
+| Deliverables: PDF | Broken on a clean install (reportlab) |
+| Synthetic corpus generator | Present (not re-run) |
+| Eval harness for `data/eval/golden_questions.json` | **Missing** (no runner) |
+
+---
+
+## 6. Requirement traceability
+
+| # | Requirement (SIH26117) | File(s) | Status | How to demo today |
+|---|---|---|---|---|
+| R1 | Air-gapped, local open-weight models | `config.py`, `core/llm.py`, `core/netguard.py` | **Partial.** Models are local via Ollama (Qwen2.5 Apache-2.0, nomic, moondream). Leaks: Streamlit checkip at startup, Global mode, Ollama updater. | Security page → "Attempt an outbound connection" + Attestation. Pull the network cable first. |
+| R2 | Router holding several models, picks per task, accepts new models without redesign | `config.py` (`CHAT_MODEL`, `*_FALLBACKS`), `llm.resolve_model()` | **Missing.** There are three fixed roles (chat, embed, vision) with first-available fallback. No task→model routing, no registry, no per-task policy. Adding a model means editing `config.py` lists. | Not demoable. At most, show the masthead model pill. |
+| R3 | Agent loop plans multi-step work, calls local tools, iterates | `agent.py` | **Partial.** Iterative ReAct-style loop (≤8 steps, one tool per turn), no explicit plan. Tools: KB search, equipment dossier, list docs/tags, sandboxed Python, generate docx/pdf/pptx, xlsx, chart. | Chat: "Plot P-2104B vibration vs alert limit and give me a workbook", then approve each gated step. Expand "How this answer was reached". |
+| R3a | Tool: file read/write | none | **Missing.** There's no file tool. Writes happen only through generators, and the sandbox can't read inputs (by design). | none |
+| R3b | Tool: sandboxed code | `core/sandbox.py` | **Done**, with the escapes in §8 | Security → Run sandbox self-test. Chat calc with approval. |
+| R3c | Tool: spreadsheets | `extract.extract_xlsx` (indexing only), `outputs.make_xlsx` | **Partial.** Sheets are flattened to text for RAG. No tool to load a sheet into the sandbox for calculation, so the LLM must copy numbers into `DATA`. | Ask about the vibration log. Generate a workbook. |
+| R3d | Tool: internal doc search | `core/kb.py`, `agent._tool_search_kb` | **Done** | Any chat question. Watch the trace. |
+| R4 | Multimodal ingestion: scanned PDFs | `extract.extract_pdf` (<90 chars/page → pypdfium2 render → Tesseract) | **Done in code, verified.** OCR recovers the handover log's key facts. The committed index still has 0 chunks for it, so rebuild before the demo (after fixing `.gitattributes`). | Set `SIH_TESSERACT_CMD`, Corpus → Rebuild index, then ask "What did the night shift handover log on 27 Aug record about P-2104B?" |
+| R4b | Handwriting | none dedicated | **Missing.** Tesseract is poor on handwriting. The vision model is only used if `allow_vision=True`, which the UI never passes. | none |
+| R4c | Engineering drawings | `extract.extract_image`, `llm.describe_image` | **Partial.** OCR alone recovers only 2 tags from the P&ID. Vision is disabled in the UI rebuild path and untested. No symbol or tag understanding. | Not demoable well yet |
+| R4d | Photos | same as R4c | **Partial.** Only via vision if enabled. There's no chat-time "attach an image" flow. | none |
+| R5 | Retrieval grounding on org docs | `core/kb.py`, `core/citecheck.py`, `agent._system_prompt` | **Done** (hybrid + tag boost + mechanical cite check). Caveat: bug 10. | Ask "What is the alert limit for P-2104B vs P-2104A?" |
+| R6 | Real deliverables: DOCX/XLSX/PPTX | `core/outputs.py`, agent tools | **Done** (PDF broken until reportlab is added) | "Make a 1-page Word report / a briefing deck on P-2104B return to service" |
+| R6b | Working code as a deliverable | `core/sandbox.py` | **Partial.** Code runs and is shown in the approval card, but it is never saved or exported as a `.py` or notebook. | Approval card shows the code |
+| R6c | Calculations with steps shown | `sandbox` + approval card | **Partial.** The code is visible before running. The result shows only `Computed: <result>` in the trace. There's no step-by-step calc sheet in the answer or deliverable, and nothing forces the LLM to use the sandbox (prompt only). | none |
+| R7 | Visible proof nothing leaves the machine | `netguard.py`, Security page, title block "Egress", `audit.py` | **Partial.** Good in-process proof and attestation. Undermined by the startup leak (not counted), the tamper demo no-op, and missing query/login audit events. | Security page |
+| R8 | Every action logged (our rule) | `core/audit.py` callers | **Partial.** There is no event for a user question, login/failed login/logout, cache hit, upload, source view or LLM call. Approvals are logged as `actor="human"`, not the username. | Admin → Activity / Audit Logs |
+
+---
+
+## 7. Bugs ranked by demo risk
+
+| # | Risk | Bug | Location | Repro |
+|---|---|---|---|---|
+| 0 | 🔴 Critical | On any Windows clone, `* text=auto` converts 6 reportlab PDFs to CRLF. `INC-2026-0042` (the narrative centre of the demo) becomes unparseable, and the first "Rebuild index" silently drops it (0 chunks, the error shows only in per-doc notes). | `.gitattributes` | `git ls-files --eol data/documents/`, then rebuild |
+| 1 | 🔴 Critical | Clicking any "Open <DOC>" citation button crashes the page with AttributeError. The source viewer module was overwritten by a plantwatch copy. | `app.py:545-549`, `core/preview.py` | Ask any cited question, click "Open …" |
+| 2 | 🔴 Critical | The tamper demo can't tamper. It shows an error box that says "Chain intact". | `app.py:808` (compact-JSON needle vs spaced JSON in `audit.py:619`) | Security → Break the chain → Tamper |
+| 3 | 🔴 High | A fresh clone can't sign in. The committed `accounts.db` has an admin with an unknown password, so `ADMIN_PASSWORD` is ignored. | `data/accounts.db`, `app.py:68-71`, `accounts.init` | Follow the README |
+| 4 | 🔴 High | Streamlit phones `checkip.amazonaws.com` at startup, before netguard, and the egress counter shows 0 | `.streamlit/config.toml` | Start the app with a packet capture running |
+| 5 | 🔴 High | Scanned handover log and P&ID have 0 chunks in the shipped index. The multimodal story and golden q "night shift handover" fail. | `data/index/*`, `kb.build_index(allow_vision=False)` | Corpus page: 11 docs, not 13 |
+| 6 | 🟠 High | PDF deliverable fails on a clean install | `requirements.txt` (reportlab, pypdf) | Ask for a PDF report |
+| 7 | 🟠 High | Plant Watch shows false alarms ("4.5 above the 2 limit") and conflicts shows 5 duplicate identical findings. Judges will read these. | `plantwatch._rule_limit_breach`, `conflicts.check_restriction_conflicts` | Watch → Run scan |
+| 8 | 🟠 Med-High | Any audit record > 8 KB permanently breaks the chain. A long `generate_document` payload (logged in full in `agent.approval_requested` / `tool_used`) can trigger it. | `audit._last_record` (8 KB tail) | Log a 9 KB payload, then log again |
+| 9 | 🟠 Medium | `Agent.last_citations` is never reset between questions. Old sources count as "verified" and get stamped onto later documents' provenance. | `agent.py:334,383`, `app.py:334` | Ask about doc A, then doc B, then cite A |
+| 10 | 🟠 Medium | Answer cache is global. User X gets user Y's cached answer. A cached reply bypasses the agent, so the follow-up has no context and there's no audit event. | `app.py:488-495`, `core/answercache.py` | Ask the same question as two users |
+| 11 | 🟠 Medium | "Files produced" lists every user's generated files (and committed old ones) | `app.py:523`, `outputs.list_generated` | Log in as anyone |
+| 12 | 🟡 Medium | If the model emits several native `tool_calls`, only the first runs, but all are recorded in history, so the next turn has unanswered calls | `agent.py:443-454` | Model-dependent |
+| 13 | 🟡 Medium | Sequential VRAM loading unloads the embed model on every `chat()` call, so every search reloads nomic (thrash) | `llm.use_model` + `kb._dense` | Watch `/api/ps` during a multi-step question |
+| 14 | 🟡 Low | Material icons render as ligature text | `ui/theme.py` font-family overrides | Sidebar collapse arrow, password eye |
+| 15 | 🟡 Low | First sign-in click failed with the correct password (seen once) | `app.py:93-102` | Type both fields, click immediately |
+| 16 | 🟡 Low | Committed chats show up in a new admin's "Recent Chats" | `data/chats.db` | Log in as admin |
+| 18 | 🟡 Low | The Tesseract path is read from `SIH_TESSERACT_CMD` (+ Program Files guesses). The team convention should be `TESSERACT_CMD`: rename it in `config.py:87` (keep the old name as a fallback) and document it. | `config.py` | none |
+| 19 | 🟡 Low | OCR text skips boilerplate stripping (banner lines land in chunks). OCR tag noise creates false tags (`SHL-2026-08`). | `extract.extract_pdf`, `chunker.find_tags` | Rebuild with OCR |
+| 17 | 🟡 Low | `gitignore` has no leading dot, so all runtime state, DBs, the audit log and generated files are committed | `/gitignore` | `git check-ignore data/accounts.db` → not ignored |
+
+---
+
+## 8. Security gaps
+
+1. **Network exposure.** Streamlit binds `0.0.0.0`/`::` with `enableCORS=false`, and Streamlit accepts WebSockets from any origin. Anyone on the LAN (or a malicious web page, via cross-site WebSocket) can reach the app. Bind to `127.0.0.1` or set `server.allowedHosts`/`corsAllowedOrigins`.
+2. **Sandbox file escapes (verified).**
+   - Arbitrary read via `pandas.read_*` and `np.load`. Reads are unguarded and the static check only forbids `open()`.
+   - Arbitrary write via openpyxl/zipfile, which use `io.open` and bypass the patched `builtins.open`.
+   - No memory cap on Windows, so a memory bomb can freeze the demo laptop.
+   - No OS-level network isolation in the child.
+3. **Fetcher SSRF bypass.** `urllib.request.urlopen` follows redirects automatically (HTTPRedirectHandler), so the "re-validate every hop" logic never runs: a public URL can 302 to `169.254.169.254` or `127.0.0.1:11434`. There's also a DNS-rebinding TOCTOU between `_check_host` and `urlopen`.
+4. **RBAC is cosmetic.** Operator and employee are identical. Any approved user can approve code execution and file writes. There are no per-role tool limits. Approvals are logged as `human`, not the approving user.
+5. **Cross-user data leakage.** Shared answer cache, shared generated-files list, and a single `GENERATED` folder served to everyone.
+6. **Auth hardening.** 6-char minimum password, no lockout or rate limit, and no audit of login success or failure.
+7. **Committed state.** `accounts.db` (bcrypt hashes + usernames), `chats.db`, the audit log and generated files are all in git because `.gitignore` is misnamed. An absolute path from the author's machine is also embedded in the historical `.pyc` files.
+8. **Audit limitations.** The log is writable by the app process. Deletion or truncation is undetectable (acknowledged in the README). There's no signing or anchoring of the head hash, and there's the 8 KB tail bug.
+9. **Prompt injection.** Global-mode sources and corpus text go straight into the prompt. Mitigation is prompt wording only. The approval gate is the real backstop.
+10. **Uploads.** No size limit. Files are written with the client-supplied name into `data/uploads/`, and any uploaded doc goes into the shared KB for all users.
+
+---
+
+## 9. Dead code
+
+- `core/preview.py`: a duplicate of plantwatch (and what the app actually needs from it is missing)
+- `core/__init__.py` `__all__` lists `tools` and `agent`, neither of which exists in `core/`
+- `/golden_questions.json`: stale placeholder, superseded by `data/eval/golden_questions.json`
+- Defined but never called:
+  - `audit.log_session_start`, so "This session" never has a session.start record
+  - `extract.ocr_status`, `extract.probe`
+  - `llm.supports_native_tools`, `llm.benchmark`, `llm.pull_model`, `llm.chat_stream`
+  - `kb.format_for_prompt`, `kb.get_chunk`, `kb.is_ready`
+  - `chatstore.delete_chat`
+  - `accounts.ROLE_RANK`
+  - `agent.system_status`
+  - `config.EMBED_DIM_HINT`
+- `agent._tool_document` handles `image_paths`, but the tool schema never exposes it, so charts are never embedded in PDF/PPTX
+- `answercache.put(trace=…)` is never passed
+- `pymupdf` is in requirements but never imported
+- README references `docs/` (doesn't exist) and a "Trust tab" (doesn't exist)
+
+---
+
+## 10. Performance bottlenecks
+
+| Where | Cost | Why |
+|---|---|---|
+| Every Streamlit rerun (`app.py:198 _status()`) | 3 Ollama HTTP calls + full `audit.verify()` (re-hashes the whole log) + `answercache.stats()` (reads and parses the cache JSON). With Ollama down: +~2 s per call. | Runs on every click, including typing and navigation |
+| `llm.use_model()` on every `chat()` | Extra `/api/ps` + unload calls per agent step. Evicts the embed model, so each `kb.search` cold-loads nomic. | `SEQUENTIAL_MODEL_LOADING=True` treats the embed model like the vision model |
+| Cold start of qwen2.5 7B | See §3b | `OLLAMA_TIMEOUT=300` hides it behind a spinner |
+| `audit.log()` | `fsync` per event + tail read | Fine now. `verify()` is O(n) on every page load. |
+| `conflicts.scan()` 26.6 s, `plantwatch.scan()` 10 s | Many sequential `kb.search` calls, each embedding the query | Blocking, inside the button handler |
+| `kb.search` dense leg | One embed call per query. Silent 2 s failure when Ollama is down. | No timeout tuning, no query-embedding cache |
+| `outputs.make_chart` first call | 13.4 s | matplotlib font-cache build. Pre-warm at startup. |
+| `answercache.get` "similar" | Embeds every question + pure-Python cosine over ≤400 entries | Adds one embed round-trip even on a cache miss |
+| Everything is synchronous in the Streamlit script thread | The UI is frozen during agent runs (up to 8 LLM turns). No streaming (`chat_stream` unused). | none |
