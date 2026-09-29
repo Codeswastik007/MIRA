@@ -69,6 +69,31 @@ def _cursor():
         conn.close()
 
 
+# Values that must never protect the admin account: the README's
+# placeholder and the usual suspects.
+ADMIN_PASSWORD_PLACEHOLDERS = {
+    "choose-a-real-password", "changeme", "change-me", "change_me",
+    "password", "admin", "admin123", "administrator", "default", "secret",
+    "12345678", "123456789", "password1", "sih26117", "mrpl",
+}
+ADMIN_PASSWORD_MIN_LEN = 8
+
+
+def validate_admin_password(raw: str | None) -> str:
+    """Return the password if it is fit to protect the admin account, else
+    raise ValueError saying why. The app refuses to run until this passes."""
+    pw = (raw or "").strip()
+    if not pw:
+        raise ValueError("ADMIN_PASSWORD is not set.")
+    if pw.lower() in ADMIN_PASSWORD_PLACEHOLDERS:
+        raise ValueError("ADMIN_PASSWORD is still a default/placeholder "
+                         "value. Choose a real password.")
+    if len(pw) < ADMIN_PASSWORD_MIN_LEN:
+        raise ValueError(f"ADMIN_PASSWORD must be at least "
+                         f"{ADMIN_PASSWORD_MIN_LEN} characters.")
+    return raw  # type: ignore[return-value]
+
+
 def init(bootstrap_admin: dict | None = None) -> None:
     """Create the table if absent, and seed one approved admin if the
     database has no admin yet. Call once at app start - it is cheap and

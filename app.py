@@ -65,10 +65,22 @@ theme.install()
 # One-time-per-process setup. CREATE TABLE IF NOT EXISTS underneath, so this
 # is cheap and safe to run on every rerun rather than trying to gate it.
 # ---------------------------------------------------------------------------
+#
+# ADMIN_PASSWORD seeds the admin account the first time the app runs against
+# an empty accounts database. The app refuses to run without a real one, so
+# a fresh install can never come up with no way in - or a guessable way in.
 _admin_password = os.environ.get("ADMIN_PASSWORD")
-accounts.init(bootstrap_admin=(
-    {"username": "admin", "password": _admin_password,
-     "full_name": "Administrator"} if _admin_password else None))
+try:
+    accounts.validate_admin_password(_admin_password)
+except ValueError as _exc:
+    st.error(f"Refusing to start: {_exc}\n\nSet the ADMIN_PASSWORD "
+             f"environment variable to a real password (at least "
+             f"{accounts.ADMIN_PASSWORD_MIN_LEN} characters) and restart. "
+             f"On first run it becomes the password of the `admin` account.")
+    st.stop()
+accounts.init(bootstrap_admin={"username": "admin",
+                               "password": _admin_password,
+                               "full_name": "Administrator"})
 chatstore.init()
 
 SS = st.session_state
@@ -105,9 +117,6 @@ def _render_login() -> None:
         SS.auth_screen = "register"
         SS.auth_error = ""
         st.rerun()
-    if not _admin_password:
-        st.caption("No administrator account exists yet — set ADMIN_PASSWORD "
-                   "and restart the app before anyone can sign in.")
     theme.auth_shell_close()
 
 

@@ -60,15 +60,18 @@ ollama pull qwen2.5:7b-instruct
 ollama pull nomic-embed-text
 ollama serve
 
-# 3. Set your admin password (first run only — creates the bootstrap admin account)
-export ADMIN_PASSWORD="choose-a-real-password"      # Mac/Linux
-$env:ADMIN_PASSWORD = "choose-a-real-password"       # Windows PowerShell
+# 3. Set your admin password (required on every start; the app refuses to run
+#    without a real one). On first run, when no accounts database exists yet,
+#    it creates the `admin` account with this password. data/accounts.db is
+#    local state and is never committed.
+export ADMIN_PASSWORD="<your own password, 8+ chars>"      # Mac/Linux
+$env:ADMIN_PASSWORD = "<your own password, 8+ chars>"       # Windows PowerShell
 
 # 4. Run it
 streamlit run app.py
 ```
 
-First login: username `admin`, password whatever you set above.
+First login: username `admin`, password whatever you set above. (Already have a `data/accounts.db` from an earlier run? Its admin keeps its old password; delete the file to re-seed.)
 
 ## Project structure
 
