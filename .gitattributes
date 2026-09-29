@@ -1,2 +1,30 @@
-# Auto detect text files and perform LF normalization
+# Auto-detect text files and normalise their line endings...
 * text=auto
+
+# ...but never touch binaries. Git's text heuristic classified the
+# reportlab-generated PDFs as text, so Windows checkouts rewrote \n as \r\n
+# and corrupted their xref offsets (INC-2026-0042 stopped parsing).
+*.pdf   binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.bmp   binary
+*.tif   binary
+*.tiff  binary
+*.ico   binary
+*.docx  binary
+*.xlsx  binary
+*.xlsm  binary
+*.pptx  binary
+*.db    binary
+*.sqlite binary
+*.npy   binary
+*.npz   binary
+*.pkl   binary
+*.zip   binary
+*.pyc   binary
+*.ttf   binary
+*.otf   binary
+*.woff  binary
+*.woff2 binary

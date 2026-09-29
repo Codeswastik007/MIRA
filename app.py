@@ -688,6 +688,16 @@ def page_corpus() -> None:
         if b2.button("Clear answer cache", use_container_width=True):
             st.info(f"Cleared {answercache.clear()} cached answers.")
 
+    # Shown after every rebuild AND on every visit until fixed: a document
+    # that failed to index is invisible to the assistant, which is exactly
+    # the kind of gap that must never be silent.
+    failed = kb.failed_documents()
+    if failed:
+        st.error(f"{len(failed)} file(s) could not be indexed and are NOT "
+                 f"searchable:\n\n" + "\n".join(
+                     f"- **{f['filename']}** — {f['reason']}"
+                     for f in failed))
+
     docs = kb.documents()
     if docs:
         st.dataframe([{"Document": d["doc_id"], "Title": d["title"],

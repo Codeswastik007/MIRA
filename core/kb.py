@@ -239,6 +239,14 @@ def build_index(paths: Iterable[Path] | None = None, *,
             "demo_purpose": meta["demo_purpose"],
         })
 
+    # A file that yields nothing is not "indexed with 0 chunks" - it is a
+    # document the assistant can no longer see. Record why, audit it, and hand
+    # it back so the UI can say so out loud.
+    failed = [_failure_entry(d) for d in per_doc
+              if not d["ok"] or d["chunks"] == 0]
+    for f in failed:
+        audit.log("kb.index_failed", f)
+
     # ---- vectors -----------------------------------------------------------
     vectors: np.ndarray | None = None
     embed_error = None
@@ -287,6 +295,7 @@ def build_index(paths: Iterable[Path] | None = None, *,
         "elapsed_s": round(time.time() - t0, 1),
         "chunk_stats": chunker.stats(all_chunks),
         "per_document": per_doc,
+        "failed": failed,
         "ocr_tag_corrections": corrections_all,
         "bm25": bm25.to_dict() if bm25 else None,
     }
@@ -304,10 +313,29 @@ def build_index(paths: Iterable[Path] | None = None, *,
         "embedded": vectors is not None, "embed_error": embed_error,
         "elapsed_s": meta_out["elapsed_s"],
         "ocr_tag_corrections": len(corrections_all),
+        "failed": [f["filename"] for f in failed],
     })
     report = dict(meta_out)
     report.pop("bm25", None)          # too big to hand back to the UI
     return report
+
+
+def _failure_entry(d: dict) -> dict:
+    reason = "; ".join(d.get("notes") or []) or (
+        "parsed, but no text could be recovered" if d.get("ok")
+        else "could not be parsed")
+    return {"filename": d["filename"], "doc_id": d["doc_id"],
+            "reason": reason}
+
+
+def failed_documents() -> list[dict]:
+    """Files the last build could not index. Also derived for index_meta.json
+    files written before the 'failed' key existed."""
+    load()
+    if "failed" in _META:
+        return list(_META["failed"])
+    return [_failure_entry(d) for d in _META.get("per_document", [])
+            if not d.get("ok") or d.get("chunks", 0) == 0]
 
 
 # ---------------------------------------------------------------------------
