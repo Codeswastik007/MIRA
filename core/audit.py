@@ -51,22 +51,43 @@ def _hash(prev_hash: str, body: dict) -> str:
     return hashlib.sha256((prev_hash + _canonical(body)).encode("utf-8")).hexdigest()
 
 
+_TAIL_BLOCK = 8192
+
+
+def _lines_from_end(path: Path):
+    """Yield the file's complete lines, last first, reading backwards in
+    blocks. A line is only yielded once its preceding newline (or the start
+    of the file) has been reached, however long it is.
+
+    This used to read one fixed 8 KB tail. A record longer than that came
+    back as a fragment, failed to parse, and the next record was chained to
+    GENESIS with seq 1 - breaking the chain for good."""
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        pending = b""
+        while pos > 0:
+            step = min(_TAIL_BLOCK, pos)
+            pos -= step
+            fh.seek(pos)
+            pending = fh.read(step) + pending
+            parts = pending.split(b"\n")
+            pending = parts[0]            # may still be incomplete
+            for line in reversed(parts[1:]):
+                yield line
+        yield pending                     # the first line of the file
+
+
 def _last_record() -> dict | None:
     path = Path(config.AUDIT_FILE)
     if not path.exists() or path.stat().st_size == 0:
         return None
-    # Read only the tail of the file rather than all of it.
-    with path.open("rb") as fh:
+    for raw in _lines_from_end(path):
+        if not raw.strip():
+            continue
         try:
-            fh.seek(-8192, os.SEEK_END)
-        except OSError:
-            fh.seek(0)
-        tail = fh.read().decode("utf-8", errors="replace")
-    lines = [ln for ln in tail.splitlines() if ln.strip()]
-    for ln in reversed(lines):
-        try:
-            return json.loads(ln)
-        except json.JSONDecodeError:
+            return json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
             continue
     return None
 
