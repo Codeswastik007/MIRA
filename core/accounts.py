@@ -32,6 +32,7 @@ from pathlib import Path
 import bcrypt
 
 import config
+from core import audit
 
 DB_PATH = Path(config.DATA) / "accounts.db"
 ROLES = ("admin", "operator", "employee")
@@ -163,19 +164,31 @@ def register(*, username: str, password: str, full_name: str,
 
 def authenticate(username: str, password: str) -> dict:
     """Returns {ok, user|None, error|None}. Never raises - the caller always
-    gets a shape it can render without a try/except of its own."""
+    gets a shape it can render without a try/except of its own.
+
+    Every attempt is audited: user.login on success, user.login_failed
+    (with the attempted username and why, never the password) otherwise."""
     user = get_user(username)
     if user is None or not _verify(password, user["password_hash"]):
+        audit.log("user.login_failed",
+                  {"username": username,
+                   "reason": "unknown_user" if user is None
+                   else "bad_password"}, actor=username or "anonymous")
         return {"ok": False, "user": None,
                 "error": "Incorrect username or password."}
     if user["status"] != "approved":
         msg = ("Your registration is awaiting administrator approval."
               if user["status"] == "pending" else
               f"This account is {user['status']}. Contact an administrator.")
+        audit.log("user.login_failed",
+                  {"username": username, "reason": f"status_{user['status']}"},
+                  actor=username)
         return {"ok": False, "user": None, "error": msg}
     with _cursor() as cur:
         cur.execute("UPDATE users SET last_login_at=? WHERE username=?",
                    (time.time(), username))
+    audit.log("user.login", {"username": username, "role": user["role"]},
+              actor=username)
     return {"ok": True, "user": user, "error": None}
 
 

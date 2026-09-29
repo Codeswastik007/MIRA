@@ -302,6 +302,8 @@ with st.sidebar:
     st.caption(f"{USER['full_name']}  ·  {USER['role']}  ·  "
               f"{USER['company']}")
     if st.button("Sign out", use_container_width=True):
+        audit.log("user.logout", {"username": USER["username"]},
+                  actor=USER["username"])
         SS.user = None
         SS.active_chat = None
         SS.agents = {}
@@ -443,6 +445,9 @@ def page_chat() -> None:
                     for i, c in enumerate(cits):
                         if picks[i].button(f"Open {c.split()[0]}",
                                            key=f"op_{m['id']}_{i}"):
+                            audit.log("source.viewed",
+                                      {"chat_id": chat["id"], "citation": c},
+                                      actor=USER["username"])
                             SS.focus = {"citation": c, "passage": ""}
                             st.rerun()
                 if meta.get("model"):
@@ -470,12 +475,13 @@ def page_chat() -> None:
             a, b = st.columns(2)
             if a.button("Approve and run", type="primary",
                        use_container_width=True):
-                events = ag.approve()
+                events = ag.approve(actor=USER["username"])
                 _verify_and_store_private(chat["id"], ag.last_question, ag,
                                           events)
                 st.rerun()
             if b.button("Reject", use_container_width=True):
-                events = ag.reject("Declined by the operator.")
+                events = ag.reject(USER["username"],
+                                   "Declined by the operator.")
                 _verify_and_store_private(chat["id"], ag.last_question, ag,
                                           events)
                 st.rerun()
@@ -488,6 +494,9 @@ def page_chat() -> None:
                 question = SS.queued
                 SS.queued = None
             if question:
+                audit.log("chat.question",
+                          {"chat_id": chat["id"], "mode": mode,
+                           "question": question}, actor=USER["username"])
                 chatstore.add_message(chat["id"], "user", question)
                 chatstore.rename_if_default(chat["id"], question)
                 chatstore.touch(chat["id"])
@@ -496,6 +505,13 @@ def page_chat() -> None:
                 if mode == "private":
                     cached = answercache.get(question)
                     if cached:
+                        audit.log("answer.cache_hit",
+                                  {"chat_id": chat["id"], "question": question,
+                                   "match": cached.get("match"),
+                                   "similarity": cached.get("similarity"),
+                                   "cached_question": cached.get("question"),
+                                   "age_s": cached.get("age_s")},
+                                  actor=USER["username"])
                         chatstore.add_message(
                             chat["id"], "assistant", cached["answer"],
                             {"model": cached.get("model"),
@@ -681,8 +697,14 @@ def page_corpus() -> None:
         up = st.file_uploader("Add documents", accept_multiple_files=True,
                              label_visibility="collapsed")
         if up:
-            for f in up:
-                (Path(config.UPLOADS) / f.name).write_bytes(f.getbuffer())
+            # Streamlit re-delivers the same files on every rerun; only save
+            # (and audit) each upload once.
+            done = SS.setdefault("uploaded_ids", set())
+            new = [f for f in up if f.file_id not in done]
+            for f in new:
+                kb.save_upload(f.name, f.getvalue(),
+                               username=USER["username"])
+                done.add(f.file_id)
             st.success(f"Saved {len(up)} file(s). Rebuild to index them.")
         b1, b2 = st.columns(2)
         if b1.button("Rebuild index", type="primary", use_container_width=True):

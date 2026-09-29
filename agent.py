@@ -385,15 +385,16 @@ class Agent:
         self.step_count = 0
         return self._advance()
 
-    def approve(self) -> list[dict]:
-        """The human clicked Approve on the pending tool call."""
+    def approve(self, actor: str) -> list[dict]:
+        """`actor` (the signed-in username) clicked Approve on the pending
+        tool call. Recorded by name: an approval is a person's decision."""
         if not self.pending:
             return []
         name, tool, arguments = (self.pending["name"], self.pending["tool"],
                                  self.pending["arguments"])
         self.pending = None
         audit.log("agent.tool_approved",
-                  {"tool": name, "arguments": arguments}, actor="human")
+                  {"tool": name, "arguments": arguments}, actor=actor)
         result = self._invoke(name, tool, arguments)
         events = [{"type": "tool_result", "name": name,
                   "arguments": arguments, "result": result,
@@ -401,8 +402,8 @@ class Agent:
         events.extend(self._advance())
         return events
 
-    def reject(self, reason: str = "") -> list[dict]:
-        """The human clicked Reject on the pending tool call. Nothing runs;
+    def reject(self, actor: str, reason: str = "") -> list[dict]:
+        """`actor` clicked Reject on the pending tool call. Nothing runs;
         the model is told it was declined and gets a chance to respond."""
         if not self.pending:
             return []
@@ -410,7 +411,7 @@ class Agent:
         self.pending = None
         audit.log("agent.tool_declined",
                   {"tool": name, "arguments": arguments, "reason": reason},
-                  actor="human")
+                  actor=actor)
         result = {"declined": True,
                   "reason": reason or "Declined by the operator."}
         self.messages.append({"role": "tool", "content": json.dumps(result)})

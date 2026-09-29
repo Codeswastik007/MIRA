@@ -338,6 +338,25 @@ def failed_documents() -> list[dict]:
             if not d.get("ok") or d.get("chunks", 0) == 0]
 
 
+def save_upload(filename: str, data: bytes, *, username: str) -> Path:
+    """Store a file added through the UI and audit who added what. Only the
+    base name of the client-supplied filename is kept, so it always lands
+    inside config.UPLOADS."""
+    import hashlib
+    from core import audit
+
+    name = Path(str(filename).replace("\\", "/")).name.strip() or "upload"
+    dest = Path(config.UPLOADS) / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    audit.log("corpus.upload", {
+        "filename": name, "original_name": str(filename),
+        "size_kb": round(len(data) / 1024, 1),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }, actor=username)
+    return dest
+
+
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
