@@ -8,7 +8,7 @@ current audit (what works, what's broken, requirement traceability).
 
 ```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements.txt reportlab pypdf   # reportlab/pypdf are used but not yet in requirements.txt
+.venv/Scripts/python -m pip install -r requirements.txt
 ```
 
 External runtimes (install once, while online):
@@ -24,13 +24,29 @@ ollama serve
 ADMIN_PASSWORD=<choose one> .venv/Scripts/python -m streamlit run app.py --server.address 127.0.0.1
 ```
 
-- The bootstrap admin is only created if `data/accounts.db` has no admin. The committed DB already has one, so delete `data/accounts.db` on a fresh setup.
+- `ADMIN_PASSWORD` is required on every start (8+ chars, not a placeholder). The app refuses to run without it. It seeds the `admin` account only when `data/accounts.db` has no admin (the DB is local, never committed).
 - Rebuild the index from the UI (Corpus → Rebuild index), or run: `.venv/Scripts/python -c "from core import kb; print(kb.build_index(allow_vision=True))"`
 - Regenerate the synthetic corpus: `.venv/Scripts/python scripts/make_corpus.py`
 
 ## Test / self-checks
 
-There is no test suite yet. The built-in checks are:
+```bash
+.venv/Scripts/python -m pip install -r requirements-dev.txt
+```
+
+```bash
+.venv/Scripts/python -m pytest
+```
+
+The pytest suite (`tests/`) needs no LLM. It runs against a throwaway `SIH_DATA_DIR`, and UI flows are driven through Streamlit's `AppTest`. Every fix ships with a regression test there.
+
+Retrieval eval (needs Ollama + `nomic-embed-text`; Tesseract for the scanned docs):
+
+```bash
+.venv/Scripts/python scripts/eval_retrieval.py
+```
+
+Built-in runtime self-checks:
 
 ```bash
 .venv/Scripts/python -c "from core import netguard; netguard.install(); print(netguard.self_test()['passed'])"
@@ -44,8 +60,8 @@ There is no test suite yet. The built-in checks are:
 .venv/Scripts/python -c "from core import audit; print(audit.verify())"
 ```
 
-- Eval set: `data/eval/golden_questions.json` (15 questions: `must_cite` / `must_contain`). There is no runner yet. The root `golden_questions.json` is a stale placeholder.
-- Running anything appends to tracked files under `data/` (audit log, DBs, index, generated). Run experiments from a copy, or revert `data/` before committing.
+- Eval set: `data/eval/golden_questions.json` (15 questions: `must_cite` / `must_contain`). `scripts/eval_retrieval.py` scores retrieval only; there's no answer-level runner yet. The root `golden_questions.json` is a stale placeholder.
+- Running the app appends to files under `data/` (audit log, chats DB, index, generated), some of which are still tracked. Run experiments with `SIH_DATA_DIR` pointing elsewhere, or revert `data/` before committing.
 
 ## Directory map
 
