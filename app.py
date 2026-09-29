@@ -803,27 +803,29 @@ def page_security() -> None:
         st.dataframe(r["cases"], use_container_width=True, hide_index=True)
 
     with st.expander("Break the chain on purpose"):
-        st.markdown("Edits a byte of the log, re-verifies, then restores it "
-                   "\u2014 so you can show the chain catching an edit "
-                   "rather than describing how it would.")
-        if st.button("Tamper, verify, restore"):
-            p = Path(config.AUDIT_FILE)
-            if not p.exists() or p.stat().st_size == 0:
-                st.warning("There is no audit log to tamper with yet.")
+        st.markdown("Takes a byte-exact copy of the log, edits one field of "
+                   "one record, and runs the same verification on it "
+                   "\u2014 so you can show the chain catching an edit, at "
+                   "the record that was edited, rather than describing how "
+                   "it would. The real log is never modified.")
+        if st.button("Tamper with a copy and verify"):
+            r = audit.tamper_drill()
+            if not r["ok"]:
+                st.warning(r["error"])
             else:
-                original = p.read_bytes()
-                try:
-                    lines = original.split(b"\n")
-                    i = next(k for k, ln in enumerate(lines) if ln.strip())
-                    lines[i] = lines[i].replace(b'"actor":"system"',
-                                                b'"actor":"SYSTEM"', 1)
-                    p.write_bytes(b"\n".join(lines))
-                    bad = audit.verify()
-                    st.error(f"After editing one byte: {bad['message']}")
-                finally:
-                    p.write_bytes(original)
-                good = audit.verify()
-                st.success(f"After restoring the file: {good['message']}")
+                st.markdown(f"Edited record **#{r['seq']}** (index "
+                            f"{r['index']}): `{r['field']}` "
+                            f"`{r['before']}` \u2192 `{r['after']}`")
+                t = r["tampered"]
+                (st.error if not t["ok"] else st.warning)(
+                    f"Tampered copy: {'BROKEN' if not t['ok'] else 'intact'}"
+                    f" \u2014 {t['message']}")
+                if r["detected_at_record"]:
+                    st.caption(f"Detected at exactly the edited record "
+                               f"(index {t['first_bad_index']}).")
+                u = r["untouched"]
+                (st.success if u["ok"] else st.error)(
+                    f"Real log: {u['message']}")
 
     st.markdown("---")
     st.markdown("###### Network isolation")

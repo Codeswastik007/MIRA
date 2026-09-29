@@ -143,12 +143,15 @@ def read_all(limit: int | None = None, session: str | None = None) -> list[dict]
     return out
 
 
-def verify() -> dict:
-    """Recompute the whole chain. This is what you run in front of a judge."""
-    path = Path(config.AUDIT_FILE)
+def verify(path: str | Path | None = None) -> dict:
+    """Recompute the whole chain. This is what you run in front of a judge.
+
+    On failure, first_bad_seq is the seq the bad record claims and
+    first_bad_index its 0-based position among the records in the file."""
+    path = Path(path or config.AUDIT_FILE)
     if not path.exists():
         return {"ok": True, "records": 0, "message": "No audit file yet.",
-                "first_bad_seq": None}
+                "first_bad_seq": None, "first_bad_index": None}
     prev_hash = GENESIS
     n = 0
     expected_seq = 1
@@ -160,26 +163,27 @@ def verify() -> dict:
             try:
                 rec = json.loads(ln)
             except json.JSONDecodeError:
-                return {"ok": False, "records": n, "first_bad_seq": None,
+                return {"ok": False, "records": n, "first_bad_index": n,
+                        "first_bad_seq": None,
                         "message": f"Line {lineno} is not valid JSON. The log "
                                    f"has been edited or truncated."}
             body = {k: rec[k] for k in ("seq", "ts", "session", "event",
                                         "actor", "payload", "prev_hash")
                     if k in rec}
             if rec.get("prev_hash") != prev_hash:
-                return {"ok": False, "records": n,
+                return {"ok": False, "records": n, "first_bad_index": n,
                         "first_bad_seq": rec.get("seq"),
                         "message": f"Record {rec.get('seq')} does not link to "
                                    f"the previous record. A record was "
                                    f"inserted, removed or reordered."}
             if _hash(prev_hash, body) != rec.get("hash"):
-                return {"ok": False, "records": n,
+                return {"ok": False, "records": n, "first_bad_index": n,
                         "first_bad_seq": rec.get("seq"),
                         "message": f"Record {rec.get('seq')} content does not "
                                    f"match its hash. It was modified after "
                                    f"being written."}
             if rec.get("seq") != expected_seq:
-                return {"ok": False, "records": n,
+                return {"ok": False, "records": n, "first_bad_index": n,
                         "first_bad_seq": rec.get("seq"),
                         "message": f"Sequence jumped: expected "
                                    f"{expected_seq}, found {rec.get('seq')}."}
@@ -187,9 +191,59 @@ def verify() -> dict:
             expected_seq += 1
             n += 1
     return {"ok": True, "records": n, "first_bad_seq": None,
-            "head_hash": prev_hash,
+            "first_bad_index": None, "head_hash": prev_hash,
             "message": f"Chain intact. {n} records verified, "
                        f"head {prev_hash[:16]}..."}
+
+
+def tamper_drill(index: int | None = None, field: str = "actor") -> dict:
+    """Prove, live, that editing one record is caught - at that record.
+
+    Works on a byte-exact copy of the log so the real chain is never at risk
+    (no restore step to fail, no records lost if one is appended meanwhile).
+    The chosen record is parsed, one field is changed, and it is serialised
+    exactly the way log() writes it; the copy is then run through the same
+    verify(). The old demo string-matched '"actor":"system"' against a file
+    written as '"actor": "system"', so it never edited anything.
+    """
+    import tempfile
+
+    src = Path(config.AUDIT_FILE)
+    with _LOCK:                       # a consistent snapshot, not a torn one
+        original = src.read_bytes() if src.exists() else b""
+    lines = original.split(b"\n")
+    positions = [i for i, ln in enumerate(lines) if ln.strip()]
+    if not positions:
+        return {"ok": False, "error": "There is no audit log to tamper with "
+                                      "yet."}
+    if index is None:
+        index = len(positions) // 2
+    if not 0 <= index < len(positions):
+        return {"ok": False, "error": f"Record index {index} is out of range "
+                                      f"(0-{len(positions) - 1})."}
+
+    rec = json.loads(lines[positions[index]])
+    before = rec.get(field)
+    after = (f"{before} (edited)" if isinstance(before, str)
+             else f"edited {before!r}")
+    rec[field] = after
+    lines[positions[index]] = json.dumps(
+        rec, ensure_ascii=True, default=str).encode("utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "audit_chain_tampered.jsonl"
+        copy.write_bytes(b"\n".join(lines))
+        tampered = verify(copy)
+    untouched = verify(src)
+    return {
+        "ok": True,
+        "index": index, "seq": rec.get("seq"), "field": field,
+        "before": before, "after": after,
+        "tampered": tampered,
+        "untouched": untouched,
+        "detected_at_record": (not tampered["ok"]
+                               and tampered["first_bad_index"] == index),
+    }
 
 
 def stats() -> dict:

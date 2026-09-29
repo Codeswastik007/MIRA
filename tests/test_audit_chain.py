@@ -45,3 +45,58 @@ def test_last_record_skips_trailing_blank_lines(audit_file):
 def test_empty_log_starts_at_genesis(audit_file):
     rec = audit.log("first", {})
     assert rec["seq"] == 1 and rec["prev_hash"] == audit.GENESIS
+
+
+# --- Item 3: tamper drill --------------------------------------------------
+def _seed(n):
+    for i in range(n):
+        audit.log(f"event.{i}", {"i": i}, actor="system")
+
+
+@pytest.mark.parametrize("index", [0, 3, 6])
+def test_tamper_drill_detects_edit_at_exact_record(audit_file, index):
+    _seed(7)
+    original = audit_file.read_bytes()
+
+    r = audit.tamper_drill(index=index)
+
+    assert r["ok"]
+    assert r["tampered"]["ok"] is False
+    assert r["tampered"]["first_bad_index"] == index
+    assert r["tampered"]["first_bad_seq"] == index + 1
+    assert "modified after being written" in r["tampered"]["message"]
+    assert r["detected_at_record"] is True
+    assert r["before"] == "system" and r["after"] != "system"
+    # The real log is untouched and still verifies.
+    assert audit_file.read_bytes() == original
+    assert r["untouched"]["ok"] is True
+
+
+def test_tamper_drill_default_picks_middle_record(audit_file):
+    _seed(5)
+    r = audit.tamper_drill()
+    assert r["index"] == 2 and r["tampered"]["first_bad_index"] == 2
+
+
+def test_tamper_drill_payload_field(audit_file):
+    _seed(3)
+    r = audit.tamper_drill(index=1, field="payload")
+    assert r["detected_at_record"]
+
+
+def test_tamper_drill_empty_log(audit_file):
+    assert audit.tamper_drill()["ok"] is False
+
+
+def test_tamper_drill_index_out_of_range(audit_file):
+    _seed(2)
+    assert audit.tamper_drill(index=5)["ok"] is False
+
+
+def test_verify_reports_index_of_deleted_record(audit_file):
+    _seed(5)
+    lines = audit_file.read_text(encoding="utf-8").splitlines()
+    del lines[2]
+    audit_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    v = audit.verify()
+    assert v["ok"] is False and v["first_bad_index"] == 2
