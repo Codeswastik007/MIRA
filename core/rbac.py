@@ -37,6 +37,12 @@ PERMISSIONS: list[dict] = [
                "(each approved first)",
      "evidence": ["tests/test_rbac.py::test_matrix_generate_files",
                   "tests/test_rbac.py::test_text_tool_call_is_checked_too"]},
+    {"id": "tool.drawings", "roles": _OPS,
+     "action": "Compare drawing revisions and draft MOC requests from them "
+               "(each approved first)",
+     "evidence": ["tests/test_rbac.py::test_matrix_drawings",
+                  "tests/test_drawings.py::"
+                  "test_employee_is_refused_on_the_drawings_page"]},
     {"id": "tool.approve", "roles": _OPS,
      "action": "Approve or reject a paused code or file step",
      "evidence": ["tests/test_rbac.py::test_matrix_approve"]},
@@ -75,6 +81,8 @@ TOOL_PERMISSIONS = {
     "generate_document": "tool.generate_files",
     "generate_spreadsheet": "tool.generate_files",
     "generate_chart": "tool.generate_files",
+    "compare_drawing_revisions": "tool.drawings",
+    "draft_moc_from_revision_diff": "tool.drawings",
 }
 
 
@@ -100,6 +108,14 @@ def label(permission: str) -> str:
     return p["action"] if p else permission
 
 
+def phrase(permission: str) -> str:
+    """The action as it reads mid-sentence ("compare drawing revisions and
+    draft MOC requests ..."): only the first letter lowered, so tag and
+    acronym capitals survive."""
+    text = label(permission)
+    return text[:1].lower() + text[1:]
+
+
 def check(who, permission: str, *, actor: str | None = None,
           detail: dict | None = None) -> bool:
     """can(), plus an `rbac.denied` audit record when the answer is no."""
@@ -119,7 +135,7 @@ def require(who, permission: str, *, actor: str | None = None,
     if not check(who, permission, actor=actor, detail=detail):
         raise PermissionDenied(
             f"Your role ({_role(who) or 'none'}) is not permitted to: "
-            f"{label(permission).lower()}.")
+            f"{phrase(permission)}.")
 
 
 def table() -> list[dict]:

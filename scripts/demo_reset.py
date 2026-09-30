@@ -33,7 +33,7 @@ sys.path.insert(0, str(ROOT))
 RUNTIME = ["accounts.db", "accounts.db-wal", "accounts.db-shm",
            "accounts.db-journal", "chats.db", "chats.db-wal", "chats.db-shm",
            "chats.db-journal", "logs", "index", "generated", "uploads",
-           "sandbox", "settings.json"]
+           "sandbox", "settings.json", "drawings", "drawing_uploads"]
 # Documents that only index if OCR works - the multimodal part of the demo.
 OCR_DOCS = ("SHL-2026-08-27", "PID-CDU2-003")
 

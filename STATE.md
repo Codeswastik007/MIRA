@@ -2,23 +2,27 @@
 
 _Original audit: 2026-09-29 at commit `639e27c` (sections 1–10 below
 started as that audit and have been updated pass by pass). Last updated
-2026-09-30 after pass 5 (per-user isolation, real roles, vision indexing,
-setup docs, q8_0 VRAM figures; **not committed yet**). **A new session
-should read "Start here" first, then CLAUDE.md.**_
+2026-09-30 after pass 6 (drawing revision comparison and draft MOC
+integrated: agent tools, Drawings page, MOC procedure document; **not
+committed yet**). **A new session should read "Start here" first, then
+CLAUDE.md (now a local, untracked file).**_
 
 ---
 
 ## Start here (state as of 2026-09-30)
 
 ### Where the code is
-- Branch `main`. Passes 1–4 are committed:
+- Branch `main`. Passes 1–5 and the drawing-diff feature are committed:
   - Pass 1: `1bcda68` … `1f6369b`
   - Pass 2: `20ab93f`
   - Pass 3 (router): `34f05bf`
   - Pass 4 (real-model fixes): `3eefdbd`
-  - **Pass 5** (isolation, roles, vision indexing, docs, VRAM figures): in
-    the working tree, **uncommitted** when this was written. See "Pass 5"
-    in §0.
+  - Pass 5 (isolation, roles, vision indexing, docs, VRAM): `683a5a0`,
+    `f6141a7`
+  - `core/revdiff.py` + `core/moc_draft.py` (branch `feature/revdiff`,
+    merged in `7006eb5`); opencv added and CLAUDE.md untracked in `323b262`
+  - **Pass 6** (integrating the drawing diff): in the working tree,
+    **uncommitted** when this was written. See "Pass 6" in §0.
 - Runtime data is untracked: `data/chats.db`, `data/index/`, `data/logs/`,
   `data/generated/` and `accounts.db` were removed from the index. Only
   `data/documents/` (the corpus) and `data/eval/` (golden sets) are tracked.
@@ -99,12 +103,13 @@ live checks the split 7B scored 2/5 at 12–31 s, against the 3B's 3/5 at
 at 3× the latency.
 
 ### How to verify the current state (in this order)
-- `.venv/Scripts/python -m pytest`: **462 passed** (~3.2 min, no
-  models needed).
+- `.venv/Scripts/python -m pytest`: **542 passed** (~5.3 min, no
+  models needed; the revdiff tests need Tesseract for the scan cases).
 - `.venv/Scripts/python launch.py --check`: preflight (needs
   `ADMIN_PASSWORD`, 8+ chars).
 - `.venv/Scripts/python scripts/eval_retrieval.py`: **13/15 all-docs,
-  15/15 any-doc, 28/29 facts** (retrieval only).
+  15/15 any-doc, 28/29 facts** (retrieval only; unchanged with the 14th
+  document).
 - `.venv/Scripts/python scripts/live_check.py`: real models. It now
   builds its index the way the UI rebuild does (OCR + vision). Final pass-5
   run: **7/9**, the same two failures as pass 4 (all runs are in "Pass 5").
@@ -137,7 +142,19 @@ at 3× the latency.
    runs, but all are recorded in the history.
 7. **Auth hardening:** 6-character user passwords, no lockout or rate
    limit. Uploads have no size limit.
-8. **Requirement gaps** (see §6):
+8. **Chunk section labels are wrong** (`core/chunker.py`): a chunk is
+   labelled with the LAST heading inside it, often a trailing one, so a
+   citation's "(section)" can name the next section. The MOC clause hook
+   works around it (it splits passages at numbered clauses and cites the
+   clause), but ordinary chat citations still carry the label. Fixing the
+   chunker changes citations corpus-wide: re-run the retrieval eval and
+   live check after.
+9. **MOC category from llama3.2:3b is unreliable.** On the live run it
+   called a drawing issued for construction "Temporary" twice (once even
+   with the title-block status in the prompt); the new guard rejected the
+   second answer and the rules decided. Treat the category as the rules'
+   unless a better drafting model is installed.
+10. **Requirement gaps** (see §6):
    - R3a: no file read/write tool;
    - R3c: no spreadsheet-into-sandbox tool;
    - R4b: handwriting;
@@ -161,6 +178,10 @@ at 3× the latency.
   `--vision` run to measure what the vision text adds (or costs).
 - **Fix bug 12** (multiple native tool calls), then auth hardening
   (lockout, stronger user passwords, upload size limit).
+- **Chunker:** label a chunk by the heading its content belongs to (open
+  issue 8), then re-baseline retrieval and the live check.
+- **Drawings:** a drawing-comparison check in `scripts/live_check.py`, and
+  comparing multi-sheet PDFs (revdiff compares one page per file today).
 
 ---
 
@@ -403,6 +424,29 @@ The live check's scripts run as `operator` (they approve the calculation and the
 
 **Test suite: 462 passed** (was 421), ~3.2 min, no models needed. **Retrieval eval:** not re-run; `eval_retrieval.py` still builds an OCR-only index, and no retrieval code changed.
 
+
+### Pass 6 (uncommitted working tree): drawing revision diff integrated
+
+| Item | What changed | Regression tests |
+|---|---|---|
+| 1. Agent tools | `compare_drawing_revisions(rev_a, rev_b)` and `draft_moc_from_revision_diff(changelist)`. Both need the new **`tool.drawings`** permission (Operator, Admin), are approval-gated and listed in `SIDE_EFFECT_TOOLS`. Revisions are named by **file name only**: `core/drawings.py` looks them up in the user's own uploads (this chat, then the user's other chats), then the samples, so no path and no other user's file can be reached. A refusal (poor alignment, different drawing numbers) is returned with revdiff's **reason as-is** plus the alignment numbers. The full result goes to the page; the model sees a summary (private `_` keys are never sent to it). The overlay PDF/PNG and the MOC DOCX are recorded per user and chat. **Router:** a new `drawing_diff` task ("compare these drawing revisions", "what changed between Rev A and Rev B", "draft an MOC from the revision diff") needs a tool-calling chat model and zeroes vision, even with an image attached, so these requests never go to a vision model. `drafting` is an alias of the `summarize` task. | `test_drawings.py` (router with and without an image; gated tools; a model's request waits at the gate then runs; refusal reason verbatim; names not paths; another user's upload unreachable), `test_rbac.py::test_matrix_drawings` |
+| 2. Drawings page | Sidebar → **Drawings**: upload Rev A and Rev B (or **Use the sample revisions**), **Compare** → approval card → overlay image, change table, redline PDF download; or, on refusal, the reason and an alignment table. Then **Draft MOC** → approval → DOCX download. It has its own agent and chat ("Drawing comparison"), with no model in the loop: `Agent.request_tool()` puts the page's request through the same role check, gate and audit, and `approve(..., resume=False)`. Originator = the signed-in user's display name. Found live and fixed: a new upload now becomes the selection (Streamlit kept the first default); a refused upload is attempted and audited once, not on every rerun; page notices survive the rerun. | `test_drawings.py`: employee refused and audited; operator compares, approves, drafts, downloads (both approvals audited by name, files owned by user and chat); refusal shows reason and numbers and no Draft MOC button |
+| 3. Hooks, config | `moc_draft.routed_hooks()`: **classify_llm** = `router.route("drafting")` + `llm.chat` (audited routing decision); **clause_search** = `kb.search` restricted to `config.MOC_CLAUSE_SOURCES` (`["MOC-GUIDE-001"]`). Two fixes found while wiring them: (a) queries were built from tag numbers, which appear in no procedure, so the instrument got "Purpose and scope" and the valve clause went to the PSV. Now there is one query per element type ("relief device changes requirements", …) plus hazard-screening and approval-authority queries. (b) Chunks carry the wrong section label (open issue 8), so `best_clauses()` splits each passage at numbered clause headings and cites the clause itself (`MOC-GUIDE-001 p.2 §6.1 Relief device changes - requirements`) with that clause's text as the excerpt. Category guard: a model's "Temporary" category is rejected unless the drawing or its changes say temporary (then the rules decide); the prompt now includes the drawing number, revisions and title-block status. All `REVDIFF_*` constants and `OCR_MAX_GLYPH_MM` moved to `config.py`. | `test_drawings.py` (hooks end to end: routed model called, §6.1–6.4 cited, originator filled; `best_clauses` unit; no drafting model → rules; knobs live in config and changing one changes the result), `test_moc_draft.py::test_temporary_is_not_accepted_unless_the_drawing_says_so` |
+| 4. MOC guidance document | New synthetic corpus document **`MOC-GUIDE-001` "MOC Procedure Guidance (synthetic)"** (3-page PDF): purpose and scope (names OISD-GDN-178 as the governing reference; own wording, nothing copied), change categories, initiation and risk ranking, hazard screening and HAZOP, required reviews, requirements by element type (6.1 relief devices, 6.2 valves, 6.3 instruments and tags, 6.4 lines and piping, 6.5 drawing revisions), documents to update, PSSR, approval authority, close-out. Added as a builder (`build_pdfs.build_moc_guidance`, `corpus_spec`, `make_corpus`); only this PDF was generated and its manifest entry appended, so the other 13 files are byte-identical. Local index rebuilt: 14 documents, 107 chunks. | `test_drawings.py::test_moc_guidance_is_in_the_corpus_and_indexed`; `test_demo_reset` now reads the corpus size from the manifest |
+| 5. Claim | Security page: "Drawing changes are found by deterministic comparison; unrelated drawings are refused.", backed by the revdiff ground-truth and refusal tests and the router test. | `test_security_claims.py` (every claim's tests exist; the page shows it) |
+
+**Live test through the app** (real models; `launch.py` on a throwaway data dir with test accounts; browser pane). The uploads were set on the page's file inputs by script from a localhost-only file server, because the browser tools can't open a file picker; everything else was clicks.
+
+| Step | Result | Time |
+|---|---|---|
+| Operator uploads Rev A (vector PDF, 4.4 KB) and Rev B (skewed JPEG scan, 1.6 MB) | Saved under the operator's folder; `drawing.upload` audited with sha256 | < 1 s each |
+| Compare → approval card → Approve | 4/4 changes: PSV-2142 and HV-2131 added, FIC-2105→FIC-2115 modified, 2"-HC-1023-A1A removed. Alignment ORB+RANSAC, ECC-refined, good (95.6% linework agrees, 1,946 inliers). Tags from PDF text layer (A) and OCR (B). Overlay shown, change table, redline PDF download (served, `%PDF`). | **12.0 s** (approve → result) |
+| Draft MOC → Approve (first) | DOCX 264 KB: 10 sections + Annex A; originator "Live Test Operator"; section 9 = 8 retrieved clauses (§6.1–6.4, §4.1, §4.2, §4.4, §9). Category from llama3.2:3b: **"Temporary - Engineering / Hardware"** (wrong) → guard added | **2.9 s** |
+| Draft MOC → Approve (after the guard) | llama again said Temporary; rejected; rules → Permanent - Engineering / Hardware. Download served as DOCX (`PK`, 270,682 bytes) | **1.9 s** |
+| Employee: upload, then samples + Compare | Upload refused (`rbac.denied`, action `drawing.upload`); Compare refused before the gate (`rbac.denied`, stage `request`); no approval card, nothing written | instant |
+
+**Test suite: 542 passed** (was 462). **Retrieval eval:** unchanged at 13/15 · 15/15 · 28/29 with 14 documents. The "every document that mentions P-2104B" question (already partial) now also misses SHL-2026-08-27, likely because the new document takes one of the 8 slots.
+
 ---
 
 ## 1. Repo map
@@ -598,10 +642,10 @@ subprocesses or other processes. The README states this honestly.
 | R3d | Tool: internal doc search | `core/kb.py`, `agent._tool_search_kb` | **Done** | Any chat question. Watch the trace. |
 | R4 | Multimodal ingestion: scanned PDFs | `extract.extract_pdf` (<90 chars/page → pypdfium2 render → Tesseract) | **Done in code, verified.** OCR recovers the handover log's key facts. The committed index still has 0 chunks for it, so rebuild before the demo (after fixing `.gitattributes`). | Set `SIH_TESSERACT_CMD`, Corpus → Rebuild index, then ask "What did the night shift handover log on 27 Aug record about P-2104B?" |
 | R4b | Handwriting | `core/vision.py` | **Partial at best.** The scanned handover log (printed plus handwritten-style entries) extracts 5/5 fields with OCR + vision, and the index now carries its vision transcription too (pass 5). There's no dedicated handwriting test set or model. | none dedicated |
-| R4c | Engineering drawings | `core/vision.py`, `extract.extract_image`, `kb.rebuild` | **Partial.** Field extraction from the P&ID: 5/5 fields in the live check and scorecard (granite alone 0/5). Since pass 5 the index built from the UI includes the tiled vision transcription of the drawing next to its OCR text. No symbol or connectivity understanding. | Corpus → Rebuild index (admin), then ask about PID-CDU2-003; or `python scripts/live_check.py --skip questions,calculation,deliverables` |
+| R4c | Engineering drawings | `core/vision.py`, `extract.extract_image`, `kb.rebuild` | **Partial.** Field extraction from the P&ID: 5/5 fields in the live check and scorecard (granite alone 0/5). Since pass 5 the index built from the UI includes the tiled vision transcription of the drawing next to its OCR text. No symbol or connectivity understanding. **Revision comparison** (pass 6): what changed between two revisions of a drawing, deterministically, with refusal of unrelated drawings, and a draft MOC from it (Drawings page). | Corpus → Rebuild index (admin), then ask about PID-CDU2-003; or `python scripts/live_check.py --skip questions,calculation,deliverables` |
 | R4d | Photos | `core/vision.py` | **Partial.** An uploaded photo is indexed with OCR + vision (pass 5), but there's no chat-time "attach an image" flow and no photo test set. | Upload a photo (admin), rebuild, ask about it |
 | R5 | Retrieval grounding on org docs | `core/kb.py`, `core/citecheck.py`, `agent._system_prompt` | **Done** (hybrid + tag boost + mechanical cite check). Caveat: bug 10. | Ask "What is the alert limit for P-2104B vs P-2104A?" |
-| R6 | Real deliverables: DOCX/XLSX/PPTX | `core/outputs.py`, agent tools | **Done**. PDF works as of pass 1; all 5 formats are covered by tests/test_outputs.py. | "Make a 1-page Word report / a briefing deck on P-2104B return to service" |
+| R6 | Real deliverables: DOCX/XLSX/PPTX | `core/outputs.py`, agent tools | **Done**. Also a DRAFT MOC request (DOCX) from a drawing revision diff, citing procedure clauses (pass 6). PDF works as of pass 1; all 5 formats are covered by tests/test_outputs.py. | "Make a 1-page Word report / a briefing deck on P-2104B return to service" |
 | R6b | Working code as a deliverable | `core/sandbox.py` | **Partial.** Code runs and is shown in the approval card, but it is never saved or exported as a `.py` or notebook. | Approval card shows the code |
 | R6c | Calculations with steps shown | `sandbox` + approval card | **Partial.** The code is visible before running. The result shows only `Computed: <result>` in the trace. There's no step-by-step calc sheet in the answer or deliverable, and nothing forces the LLM to use the sandbox (prompt only). | none |
 | R7 | Visible proof nothing leaves the machine | `netguard.py`, Security page, title block "Egress", `audit.py` | **Done for this process.** Guard installed before Streamlit; tiles, attestation and status bar agree; the tamper drill works; every claim is test-backed (passes 1+2). The limits are stated on the page. | `python launch.py`, then Security → "Attempt an outbound connection", "Tamper with a copy and verify", and the "How each claim is tested" expander |

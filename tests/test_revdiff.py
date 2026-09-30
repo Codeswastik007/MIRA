@@ -237,7 +237,7 @@ def test_refuses_unrelated_drawing_on_same_template(samples, other, tmp_path,
     assert res["ok"] is False and res["refused"] is True
     assert "not look like two revisions" in res["reason"]
     assert res["alignment"]["quality"] == "poor"
-    assert res["alignment"]["ink_overlap"] < revdiff.REVDIFF_MIN_INK_OVERLAP
+    assert res["alignment"]["ink_overlap"] < config.REVDIFF_MIN_INK_OVERLAP
     assert not out.exists() or not list(out.iterdir()),         "no change list or overlay written"
     [e] = _events(audit_file, "revdiff.refused")
     assert e["payload"]["rev_b"] == Path(samples[other]).name

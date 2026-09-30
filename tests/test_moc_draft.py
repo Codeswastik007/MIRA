@@ -159,6 +159,26 @@ def test_category_hook_accepts_only_a_listed_category(change_list):
     assert r["method"] == "rules" and "model offline" in r["rationale"]
 
 
+def test_temporary_is_not_accepted_unless_the_drawing_says_so(change_list):
+    """Live run: llama3.2:3b called a drawing issued for construction
+    'Temporary - Engineering / Hardware'."""
+    seen = []
+    r = moc_draft.classify_moc_category(
+        change_list, llm=lambda p: seen.append(p) or
+        "Temporary - Engineering / Hardware")
+    assert r["method"] == "rules"
+    assert r["category"] == "Permanent - Engineering / Hardware"
+    assert "nothing on the drawing says temporary" in r["rationale"]
+    assert "title-block status" in seen[0] and "Rev A -> Rev B" in seen[0]
+    temp = {**change_list, "changes": [
+        {**c, "summary": c["summary"] + " (temporary bypass)"}
+        for c in change_list["changes"]]}
+    r = moc_draft.classify_moc_category(
+        temp, llm=lambda p: "Temporary - Engineering / Hardware")
+    assert r == {**r, "method": "llm",
+                 "category": "Temporary - Engineering / Hardware"}
+
+
 def test_clause_hook_uses_cited_passages_only(change_list):
     hits = [{"citation": "ENG-STD-SUMM-119 p.2", "body": "Relief valves..."},
             {"citation": "", "body": "uncited passage"}]

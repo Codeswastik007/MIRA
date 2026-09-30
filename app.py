@@ -54,7 +54,7 @@ from core import netguard                                        # noqa: E402
 netguard.install()
 
 from core import (accounts, answercache, audit, chatstore, citecheck,  # noqa: E402
-                  conflicts, globalfetch, kb, llm, plantwatch,
+                  conflicts, drawings, globalfetch, kb, llm, plantwatch,
                   preview, sandbox)
 from core import claims, rbac                                     # noqa: E402
 from core import hardware, registry, router, scorecard            # noqa: E402
@@ -240,7 +240,7 @@ def _get_or_restore_agent(chat_id: str) -> agent_mod.Agent:
         ag.set_role(USER["role"])        # a role change applies at once
         return ag
     ag = agent_mod.Agent(actor=USER["username"], role=USER["role"],
-                         chat_id=chat_id)
+                         chat_id=chat_id, display_name=USER["full_name"])
     for m in chatstore.list_messages(chat_id):
         if m["role"] in ("user", "assistant"):
             ag.messages.append({"role": m["role"], "content": m["content"]})
@@ -313,8 +313,8 @@ with st.sidebar:
 
     theme.nav_section("Workspace")
     for key, label in (("chat", "Chat"), ("watch", "Watch"),
-                       ("corpus", "Corpus"), ("models", "Models"),
-                       ("security", "Security")):
+                       ("drawings", "Drawings"), ("corpus", "Corpus"),
+                       ("models", "Models"), ("security", "Security")):
         if st.button(label, key=f"nav_{key}", use_container_width=True,
                     type="primary" if SS.page == key else "secondary"):
             SS.page = key
@@ -337,6 +337,10 @@ with st.sidebar:
         SS.active_chat = None
         SS.agents = {}
         SS.outputs_view = None           # another user's data, admin-only
+        SS.drawing_agent = None
+        SS.drawing_result = None
+        SS.drawing_moc = None
+        SS.drawing_notice = None
         st.rerun()
 
 
@@ -1042,6 +1046,206 @@ def page_security() -> None:
 
 
 # ---------------------------------------------------------------------------
+# PAGE: Drawings (revision comparison -> draft MOC)
+# ---------------------------------------------------------------------------
+def _drawing_agent() -> agent_mod.Agent:
+    """The agent behind this page: its own chat (so its files are listed per
+    user and chat like any other output) and no model in the loop - the
+    page asks for the tools itself, and they wait at the approval gate."""
+    ag = SS.get("drawing_agent")
+    chat_id = SS.get("drawing_chat")
+    chat = chatstore.get_chat(chat_id) if chat_id else None
+    if ag is None or chat is None or chat["username"] != USER["username"]:
+        chat = chatstore.create_chat(USER["username"], mode="private")
+        chatstore.rename_if_default(chat["id"], "Drawing comparison")
+        SS.drawing_chat = chat["id"]
+        ag = agent_mod.Agent(actor=USER["username"], role=USER["role"],
+                             chat_id=chat["id"],
+                             display_name=USER["full_name"])
+        SS.drawing_agent = ag
+    ag.set_role(USER["role"])
+    return ag
+
+
+def _drawing_events(events: list[dict]) -> None:
+    """Keep what the page shows from the events of a tool request (in
+    session state: the page reruns straight after)."""
+    SS.drawing_notice = None
+    for ev in events:
+        res = ev.get("result") or {}
+        if ev["type"] == "tool_error":
+            SS.drawing_notice = ("error", res.get("error")
+                                 or "The request was refused.")
+        elif ev["type"] == "tool_declined":
+            SS.drawing_notice = ("info", "Declined. Nothing was run or "
+                                         "written.")
+        elif ev["type"] == "tool_result":
+            if ev["name"] == "compare_drawing_revisions":
+                SS.drawing_result = res
+                SS.drawing_moc = None
+            elif ev["name"] == "draft_moc_from_revision_diff":
+                SS.drawing_moc = res
+
+
+def page_drawings() -> None:
+    st.markdown("### Drawing revisions")
+    st.caption("Compare two revisions of one drawing and draft a Management "
+               "of Change request from the result. The comparison is "
+               "deterministic (alignment and pixel difference, tags from the "
+               "PDF text layer or OCR); no model decides what changed. Both "
+               "steps need the Operator role and wait for your approval.")
+    ag = _drawing_agent()
+    chat_id = SS.drawing_chat
+    if not rbac.can(USER, "tool.drawings"):
+        st.warning(f"Your role ({USER['role']}) cannot compare drawings or "
+                   f"draft MOC requests; any attempt is refused and "
+                   f"recorded in the audit trail.")
+
+    notice = SS.get("drawing_notice")
+    if notice:
+        (st.error if notice[0] == "error" else st.info)(notice[1])
+
+    left, right = st.columns([1, 1.6], gap="medium")
+    with left:
+        st.markdown("###### 1. Revisions")
+        if st.button("Use the sample revisions (PID-CDU2-007)",
+                     use_container_width=True):
+            with st.spinner("Generating the sample P&ID revisions\u2026"):
+                drawings.samples(build=True)
+            SS.dwg_a = "PID-CDU2-007_RevA.pdf"
+            SS.dwg_b = "PID-CDU2-007_RevB_scan.jpg"
+            st.rerun()
+        up_a = st.file_uploader("Upload Rev A (older)", key="dwg_up_a",
+                                type=[x.lstrip(".") for x in
+                                      sorted(drawings.SUFFIXES)])
+        up_b = st.file_uploader("Upload Rev B (newer)", key="dwg_up_b",
+                                type=[x.lstrip(".") for x in
+                                      sorted(drawings.SUFFIXES)])
+        done = SS.setdefault("drawing_uploaded", set())
+        for f, key in ((up_a, "dwg_a"), (up_b, "dwg_b")):
+            if f is not None and f.file_id not in done:
+                # Attempted once per file: a refused upload stays in the
+                # widget, and must not be retried (and re-audited) on
+                # every rerun.
+                done.add(f.file_id)
+                try:
+                    dest = drawings.save_upload(f.name, f.getvalue(),
+                                                user=USER, chat_id=chat_id)
+                    SS[key] = dest.name       # a new upload is selected
+                except (rbac.PermissionDenied, ValueError) as exc:
+                    SS.drawing_notice = ("error", str(exc))
+                    st.error(str(exc))
+        names = drawings.available(USER["username"], chat_id)
+        if not names:
+            st.caption("Upload Rev A and Rev B, or use the sample revisions.")
+            return
+
+        def pick(label, key, prefer):
+            # The selection lives in session state (set by an upload or the
+            # samples button); a default is chosen only when it has none.
+            if SS.get(key) not in names:
+                SS[key] = prefer if prefer in names else \
+                    names[0 if key == "dwg_a" else min(1, len(names) - 1)]
+            return st.selectbox(label, names, key=key)
+
+        rev_a = pick("Rev A", "dwg_a", "PID-CDU2-007_RevA.pdf")
+        rev_b = pick("Rev B", "dwg_b", "PID-CDU2-007_RevB_scan.jpg")
+        if st.button("Compare", type="primary", use_container_width=True,
+                     disabled=bool(ag.pending)):
+            _drawing_events(ag.request_tool(
+                "compare_drawing_revisions", {"rev_a": rev_a, "rev_b": rev_b}))
+            st.rerun()
+
+        if ag.pending:
+            st.markdown("###### Waiting for approval")
+            theme.raw(theme.pill(
+                f"{ag.pending['name'].replace('_', ' ')} is waiting for "
+                f"approval", "caution"))
+            st.caption("Nothing has run. Approving runs exactly this:")
+            st.json(ag.pending["arguments"])
+            a, b = st.columns(2)
+            if a.button("Approve and run", type="primary",
+                        use_container_width=True, key="dwg_approve"):
+                with st.spinner("Running\u2026"):
+                    _drawing_events(ag.approve(actor=USER["username"],
+                                               role=USER["role"]))
+                st.rerun()
+            if b.button("Reject", use_container_width=True, key="dwg_reject"):
+                _drawing_events(ag.reject(USER["username"],
+                                          "Declined on the Drawings page."))
+                st.rerun()
+
+    with right:
+        res = SS.get("drawing_result")
+        if not res:
+            st.caption("The redlined overlay and the change list appear here "
+                       "after a comparison.")
+            return
+        full = res.get("_revdiff") or {}
+        if not res.get("ok"):
+            st.error(f"Comparison refused: {res.get('reason')}")
+            al = res.get("alignment") or {}
+            st.dataframe([{"Measure": k.replace("_", " "), "Value": v}
+                          for k, v in al.items()],
+                         use_container_width=True, hide_index=True)
+            return
+        st.markdown(f"###### {res.get('drawing_no') or ''} Rev "
+                    f"{res['revisions'][0] or '?'} \u2192 Rev "
+                    f"{res['revisions'][1] or '?'} \u00b7 "
+                    f"{len(res['changes'])} change(s)")
+        al = res.get("alignment") or {}
+        st.caption(f"Alignment {al.get('method')}, {al.get('quality')} "
+                   f"({(al.get('ink_overlap') or 0):.1%} of linework agrees)"
+                   f" \u00b7 tags from {full.get('rev_a', {}).get('text_source')}"
+                   f" / {full.get('rev_b', {}).get('text_source')} \u00b7 "
+                   f"{res.get('elapsed_s')} s")
+        png = (full.get("outputs") or {}).get("overlay_png")
+        if png and Path(png).exists():
+            st.image(png, use_container_width=True)
+        st.dataframe([{"No.": c["id"], "Type": c["type"],
+                       "Change": c["summary"],
+                       "Tags": ", ".join(
+                           c.get("tags_added", []) + c.get("tags_removed", [])
+                           + [f"{o}\u2192{n}" for o, n in c.get("renamed", [])])}
+                      for c in full.get("changes", [])],
+                     use_container_width=True, hide_index=True)
+        for w in res.get("warnings") or []:
+            st.warning(w)
+        pdf = (full.get("outputs") or {}).get("overlay_pdf")
+        if pdf and Path(pdf).exists():
+            st.download_button("Download the redline (PDF)",
+                               data=Path(pdf).read_bytes(),
+                               file_name=Path(pdf).name, key="dwg_dl_overlay")
+
+        st.markdown("###### 2. Draft MOC request")
+        if st.button("Draft MOC", type="primary", disabled=bool(ag.pending)):
+            _drawing_events(ag.request_tool(
+                "draft_moc_from_revision_diff",
+                {"changelist": res["changelist"]}))
+            st.rerun()
+        moc = SS.get("drawing_moc")
+        if moc:
+            if moc.get("ok"):
+                cat = moc.get("category") or {}
+                st.success(f"Draft MOC written: {moc['filename']} "
+                           f"({moc['size_kb']} KB). Category: "
+                           f"{cat.get('category')} (decided by "
+                           f"{cat.get('method')}). References: "
+                           f"{moc.get('references')}.")
+                if moc.get("cited_clauses"):
+                    st.caption("Cited: " + "; ".join(moc["cited_clauses"]))
+                path = Path(moc["path"])
+                if path.exists():
+                    st.download_button("Download the draft MOC (DOCX)",
+                                       data=path.read_bytes(),
+                                       file_name=path.name,
+                                       key="dwg_dl_moc")
+            else:
+                st.error(moc.get("error") or moc.get("reason")
+                         or "The MOC could not be drafted.")
+
+
+# ---------------------------------------------------------------------------
 # PAGE: Models (hardware profile, registry, routing, scorecard)
 # ---------------------------------------------------------------------------
 def page_models() -> None:
@@ -1071,7 +1275,7 @@ def page_models() -> None:
     for task, needs_tools in (("doc_qa", True), ("summarize", True),
                               ("extraction", True), ("calculation", True),
                               ("code", False), ("vision", False),
-                              ("embed", False)):
+                              ("drawing_diff", True), ("embed", False)):
         d = router.route(task, need_tools=needs_tools, health=S["llm"],
                          log=False)
         rows.append({"Task": d.task_label, "Needs": ", ".join(d.requires),
@@ -1300,6 +1504,7 @@ def page_admin() -> None:
 {
     "chat": page_chat, "watch": page_watch, "corpus": page_corpus,
     "security": page_security, "admin": page_admin, "models": page_models,
+    "drawings": page_drawings,
 }.get(SS.page, page_chat)()
 
 

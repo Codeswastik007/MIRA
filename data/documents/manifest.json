@@ -12,7 +12,7 @@
     "synthetic_notice": "SYNTHETIC DOCUMENT - generated for SIH26117 prototype evaluation. Not an actual MRPL record."
   },
   "notice": "Every document in this corpus is SYNTHETIC. It is modelled on real refinery document formats and is internally cross-consistent, but contains no actual MRPL data. State this openly when presenting.",
-  "document_count": 13,
+  "document_count": 14,
   "equipment_register": [
     {
       "tag": "P-2104A",
@@ -248,6 +248,18 @@
       "extraction_path": "vision",
       "demo_purpose": "Image-only engineering drawing for the vision-model branch.",
       "size_kb": 128.4,
+      "classification": "CONFIDENTIAL - INTERNAL USE ONLY",
+      "unit": "CDU-2",
+      "synthetic": true
+    },
+    {
+      "doc_id": "MOC-GUIDE-001",
+      "title": "MOC Procedure Guidance (synthetic)",
+      "filename": "MOC-GUIDE-001_MOC_Procedure_Guidance.pdf",
+      "doc_type": "Procedure Guidance",
+      "extraction_path": "native_text",
+      "demo_purpose": "The site MOC procedure (synthetic). Gives a drafted MOC request real clauses to cite: categories, screening, reviews, approval authority.",
+      "size_kb": 11.6,
       "classification": "CONFIDENTIAL - INTERNAL USE ONLY",
       "unit": "CDU-2",
       "synthetic": true

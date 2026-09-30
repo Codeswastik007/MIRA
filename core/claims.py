@@ -159,6 +159,19 @@ SECURITY_CLAIMS: list[dict] = [
         ],
     },
     {
+        "text": "Drawing changes are found by deterministic comparison; "
+                "unrelated drawings are refused.",
+        "evidence": [
+            "tests/test_revdiff.py::test_detects_every_ground_truth_change",
+            "tests/test_revdiff.py::"
+            "test_refuses_unrelated_drawing_on_same_template",
+            "tests/test_revdiff.py::test_refuses_different_drawing_numbers",
+            "tests/test_revdiff.py::test_refuses_a_different_sheet_entirely",
+            "tests/test_drawings.py::"
+            "test_drawing_requests_go_to_the_tools_not_a_vision_model",
+        ],
+    },
+    {
         "text": "Each question is routed to an installed model that can do "
                 "that kind of task and fits free memory; a model that cannot "
                 "do the task is never chosen, and every routing decision is "

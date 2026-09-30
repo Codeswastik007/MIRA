@@ -21,6 +21,8 @@ data/sandbox/
 data/settings.json
 data/scorecards/
 data/_reset_backups/
+data/drawings/
+data/drawing_uploads/
 
 # Local env
 .env

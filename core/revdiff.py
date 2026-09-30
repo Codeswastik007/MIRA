@@ -28,8 +28,7 @@ separately, so "Rev A -> Rev B" is metadata, not one of the changes.
 
 Entry point: compare(rev_a, rev_b) -> dict (ok False + reason on refusal).
 
-Knobs live in the REVDIFF_* constants below (to move into config.py when this
-is integrated; the pass-5 session owns config.py right now).
+Knobs live in config.py (REVDIFF_* and config.OCR_MAX_GLYPH_MM).
 """
 
 from __future__ import annotations
@@ -45,26 +44,6 @@ import numpy as np
 import config
 
 SCHEMA = "mira.revdiff/1"
-
-# ---------------------------------------------------------------------------
-# Knobs (move to config.py at integration)
-# ---------------------------------------------------------------------------
-REVDIFF_DPI = 300                  # PDF rasterisation
-REVDIFF_ALIGN_MAX_SIDE = 2400      # feature matching runs on a downscaled copy
-REVDIFF_ORB_FEATURES = 8000
-REVDIFF_MIN_INLIERS = 40
-REVDIFF_MIN_INLIER_RATIO = 0.30
-REVDIFF_MAX_REPROJ_PX = 3.0        # full-resolution px, RMS over inliers
-REVDIFF_MIN_INK_OVERLAP = 0.80     # below this the drawings are not the same
-REVDIFF_GOOD_INK_OVERLAP = 0.93
-REVDIFF_TOLERANCE_MM = 0.35        # alignment-quality check, and the most
-                                   # positional slack the diff may use
-REVDIFF_MIN_COMPONENT_PX = 20      # speckle filter
-REVDIFF_MIN_REGION_MM2 = 0.5       # a change smaller than this is ignored
-REVDIFF_MERGE_GAP_MM = 6.0         # components closer than this are one change
-REVDIFF_OCR_MARGIN_MM = 8.0        # text read around a region
-REVDIFF_ADDED_MAX_RATIO = 0.30     # removed/(added+removed) below -> added
-REVDIFF_REMOVED_MIN_RATIO = 0.70   # ... above -> removed; between -> modified
 
 NOTICE = ("Deterministic pixel comparison (alignment, difference, OCR/text "
           "layer). No language or vision model decided what changed. A "
@@ -295,8 +274,9 @@ def _pdf_words(page, dpi: float) -> list[Word]:
         tp.close()
 
 
-def load(path: str | Path, page: int = 1, dpi: int = REVDIFF_DPI) -> Sheet:
+def load(path: str | Path, page: int = 1, dpi: int | None = None) -> Sheet:
     """A drawing as a grayscale array. PDFs at `dpi`, images at their own."""
+    dpi = dpi or config.REVDIFF_DPI
     path = Path(path)
     if not path.exists():
         raise RevDiffError(f"File not found: {path.name}")
@@ -367,7 +347,7 @@ def _prep(gray: np.ndarray, s: float) -> np.ndarray:
 
 def _orb(a: np.ndarray, b: np.ndarray, sa: float, sb: float) -> dict:
     import cv2
-    orb = cv2.ORB_create(nfeatures=REVDIFF_ORB_FEATURES, scaleFactor=1.2,
+    orb = cv2.ORB_create(nfeatures=config.REVDIFF_ORB_FEATURES, scaleFactor=1.2,
                          nlevels=8, fastThreshold=10)
     ka, da = orb.detectAndCompute(_prep(a, sa), None)
     kb, db = orb.detectAndCompute(_prep(b, sb), None)
@@ -479,17 +459,17 @@ def align(a: Sheet, b: Sheet, ink_a: np.ndarray, area: np.ndarray | None,
           tol_px: int) -> tuple[np.ndarray, np.ndarray, dict]:
     """Register B onto A. Returns (warped B gray, H, quality). Raises
     RevDiffError when the result cannot be trusted."""
-    sa = min(1.0, REVDIFF_ALIGN_MAX_SIDE / max(a.gray.shape))
-    sb = min(1.0, REVDIFF_ALIGN_MAX_SIDE / max(b.gray.shape))
+    sa = min(1.0, config.REVDIFF_ALIGN_MAX_SIDE / max(a.gray.shape))
+    sb = min(1.0, config.REVDIFF_ALIGN_MAX_SIDE / max(b.gray.shape))
     tried: list[dict] = []
     candidates: list[tuple[np.ndarray, dict]] = []
 
     orb = _orb(a.gray, b.gray, sa, sb)
     tried.append({k: v for k, v in orb.items() if k != "H"})
     orb_ok = (orb["H"] is not None and _sane(orb["H"])
-              and orb["inliers"] >= REVDIFF_MIN_INLIERS
-              and orb["inlier_ratio"] >= REVDIFF_MIN_INLIER_RATIO
-              and orb.get("reproj_rmse_px", 99) <= REVDIFF_MAX_REPROJ_PX)
+              and orb["inliers"] >= config.REVDIFF_MIN_INLIERS
+              and orb["inlier_ratio"] >= config.REVDIFF_MIN_INLIER_RATIO
+              and orb.get("reproj_rmse_px", 99) <= config.REVDIFF_MAX_REPROJ_PX)
     if orb_ok:
         candidates.append((orb["H"], orb))
         polish = _ecc(a.gray, b.gray, sa, sb, init=orb["H"])
@@ -510,7 +490,7 @@ def align(a: Sheet, b: Sheet, ink_a: np.ndarray, area: np.ndarray | None,
         if best is None or ov > best[2]:
             best = (H, wb, ov, info)
 
-    quality = {"tried": tried, "min_ink_overlap": REVDIFF_MIN_INK_OVERLAP}
+    quality = {"tried": tried, "min_ink_overlap": config.REVDIFF_MIN_INK_OVERLAP}
     if best is None:
         raise RevDiffError(
             "Could not align the two drawings: neither feature matching "
@@ -519,8 +499,8 @@ def align(a: Sheet, b: Sheet, ink_a: np.ndarray, area: np.ndarray | None,
             "revisions of the same sheet.", {**quality, "ok": False,
                                              "quality": "failed"})
     H, wb, ov, info = best
-    grade = ("good" if ov >= REVDIFF_GOOD_INK_OVERLAP else
-             "fair" if ov >= REVDIFF_MIN_INK_OVERLAP else "poor")
+    grade = ("good" if ov >= config.REVDIFF_GOOD_INK_OVERLAP else
+             "fair" if ov >= config.REVDIFF_MIN_INK_OVERLAP else "poor")
     quality.update({"method": info["method"], "ink_overlap": ov,
                     "quality": grade, "ok": grade != "poor",
                     "inliers": orb["inliers"],
@@ -532,7 +512,7 @@ def align(a: Sheet, b: Sheet, ink_a: np.ndarray, area: np.ndarray | None,
         raise RevDiffError(
             f"Alignment is poor: after the best transform ({info['method']}) "
             f"only {ov:.0%} of the drawing's linework agrees, below the "
-            f"{REVDIFF_MIN_INK_OVERLAP:.0%} needed. These do not look like "
+            f"{config.REVDIFF_MIN_INK_OVERLAP:.0%} needed. These do not look like "
             "two revisions of the same drawing (or one is a bad scan). "
             "Refusing to produce a change list.", quality)
     return wb, H, quality
@@ -611,7 +591,6 @@ def title_block_legend(rev_a: dict, rev_b: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 # Text: PDF text layer, else OCR
 # ---------------------------------------------------------------------------
-OCR_MAX_GLYPH_MM = 6.0             # bigger connected ink isn't a character
 OCR_UPSCALE = 2                    # drawing text is small; Tesseract likes it big
 
 
@@ -622,7 +601,7 @@ def text_only(gray: np.ndarray, dpi: float) -> np.ndarray:
     import cv2
     ink = binarise(gray).astype(np.uint8)
     n, lab, st, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
-    big = _mm_to_px(OCR_MAX_GLYPH_MM, dpi)
+    big = _mm_to_px(config.OCR_MAX_GLYPH_MM, dpi)
     keep = np.zeros(n, bool)
     keep[1:] = ((st[1:, cv2.CC_STAT_WIDTH] <= big)
                 & (st[1:, cv2.CC_STAT_HEIGHT] <= big)
@@ -631,12 +610,13 @@ def text_only(gray: np.ndarray, dpi: float) -> np.ndarray:
 
 
 def _ocr_words(gray: np.ndarray, box: tuple[int, int, int, int],
-               dpi: float = REVDIFF_DPI) -> list[Word]:
+               dpi: float | None = None) -> list[Word]:
     """Tesseract words inside `box` (x0, y0, x1, y1), in page coordinates.
     Words touching the crop edge are dropped (they may be cut off)."""
     from core import extract
     if not extract.tesseract_available():
         return []
+    dpi = dpi or config.REVDIFF_DPI
     import cv2
     import pytesseract
     from PIL import Image
@@ -688,9 +668,9 @@ class TextSource:
 
     def __init__(self, sheet: Sheet, gray_in_a: np.ndarray,
                  H: np.ndarray | None, use_text_layer: bool = True,
-                 dpi: float = REVDIFF_DPI):
+                 dpi: float | None = None):
         self.gray = gray_in_a
-        self.dpi = dpi
+        self.dpi = dpi or config.REVDIFF_DPI
         self.layer = None
         if use_text_layer and sheet.words:
             self.layer = _words_to_a(sheet.words, H) if H is not None \
@@ -750,9 +730,9 @@ def _touches(box, mask: np.ndarray, pad: int) -> bool:
 
 def _classify(added: int, removed: int) -> str:
     ratio = removed / max(1, added + removed)
-    if ratio < REVDIFF_ADDED_MAX_RATIO:
+    if ratio < config.REVDIFF_ADDED_MAX_RATIO:
         return "added"
-    if ratio > REVDIFF_REMOVED_MIN_RATIO:
+    if ratio > config.REVDIFF_REMOVED_MIN_RATIO:
         return "removed"
     return "modified"
 
@@ -1053,7 +1033,7 @@ def _compare(pa: Path, pb: Path, page_a: int, page_b: int, out: Path,
     if title:
         x0, y0, x1, y1 = title
         area[y0:y1, x0:x1] = False
-    tol = max(1, _mm_to_px(REVDIFF_TOLERANCE_MM, dpi))
+    tol = max(1, _mm_to_px(config.REVDIFF_TOLERANCE_MM, dpi))
 
     gray_b, H, quality = align(a, b, ink_a, area, tol)
     ink_b = binarise(gray_b)
@@ -1081,7 +1061,7 @@ def _compare(pa: Path, pb: Path, page_a: int, page_b: int, out: Path,
     # Difference with a positional tolerance.
     added = ink_b & ~_dilate(ink_a, tol)
     removed = ink_a & ~_dilate(ink_b, tol)
-    min_px = REVDIFF_MIN_COMPONENT_PX
+    min_px = config.REVDIFF_MIN_COMPONENT_PX
     comp_add = _components(added, min_px)
     comp_rem = _components(removed, min_px)
     # Keep only the pixels of surviving components (speckle filter).
@@ -1102,9 +1082,9 @@ def _compare(pa: Path, pb: Path, page_a: int, page_b: int, out: Path,
     boxes = [bx for bx in comp_add + comp_rem]
     body = [bx for bx in boxes if not in_title(bx)]
     title_changed = any(in_title(bx) for bx in boxes)
-    regions = merge_boxes(body, _mm_to_px(REVDIFF_MERGE_GAP_MM, dpi))
-    min_region = _mm2_to_px(REVDIFF_MIN_REGION_MM2, dpi)
-    margin = _mm_to_px(REVDIFF_OCR_MARGIN_MM, dpi)
+    regions = merge_boxes(body, _mm_to_px(config.REVDIFF_MERGE_GAP_MM, dpi))
+    min_region = _mm2_to_px(config.REVDIFF_MIN_REGION_MM2, dpi)
+    margin = _mm_to_px(config.REVDIFF_OCR_MARGIN_MM, dpi)
     pad = max(2, tol)
 
     changes = []
@@ -1237,11 +1217,11 @@ def _compare(pa: Path, pb: Path, page_a: int, page_b: int, out: Path,
         "changes": changes,
         "tag_diff": tag_diff,
         "warnings": warnings,
-        "params": {"max_tolerance_mm": REVDIFF_TOLERANCE_MM,
+        "params": {"max_tolerance_mm": config.REVDIFF_TOLERANCE_MM,
                    "tolerance_px": tol,
-                   "merge_gap_mm": REVDIFF_MERGE_GAP_MM,
-                   "min_region_mm2": REVDIFF_MIN_REGION_MM2,
-                   "ocr_margin_mm": REVDIFF_OCR_MARGIN_MM},
+                   "merge_gap_mm": config.REVDIFF_MERGE_GAP_MM,
+                   "min_region_mm2": config.REVDIFF_MIN_REGION_MM2,
+                   "ocr_margin_mm": config.REVDIFF_OCR_MARGIN_MM},
         "outputs": outputs,
         "notice": NOTICE,
     }

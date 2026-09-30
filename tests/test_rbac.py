@@ -93,7 +93,7 @@ def test_every_role_against_every_permission():
             ] == ["read"]
     assert {p["id"] for p in rbac.PERMISSIONS if rbac.can("operator", p["id"])
             } == {"read", "tool.run_code", "tool.generate_files",
-                  "tool.approve"}
+                  "tool.drawings", "tool.approve"}
     assert all(rbac.can("admin", p["id"]) for p in rbac.PERMISSIONS)
 
 
@@ -205,6 +205,33 @@ def test_text_tool_call_is_checked_too(fake_models, monkeypatch, audit_file,
     assert any(e["type"] == "tool_error" and e["name"] == "generate_chart"
                and e["result"].get("denied") for e in events)
     assert _denied(audit_file, "employee", "tool.generate_files")
+
+
+def test_matrix_drawings(audit_file):
+    """Both drawing tools, requested by a page or a model, for each role;
+    and approving a drawing step with each role."""
+    for role in ROLES:
+        for tool, args in (("compare_drawing_revisions",
+                            {"rev_a": "A.pdf", "rev_b": "B.pdf"}),
+                           ("draft_moc_from_revision_diff",
+                            {"changelist": "x.json"})):
+            ag = agent_mod.Agent(actor=f"u_{role}", role=role, chat_id="c")
+            events = ag.request_tool(tool, args)
+            if _allowed("tool.drawings", role):
+                assert events[-1]["type"] == "approval_required", role
+                assert ag.pending["name"] == tool
+            else:
+                assert events[-1]["result"]["denied"] and ag.pending is None
+        if not _allowed("tool.drawings", role):
+            assert len(_denied(audit_file, role, "tool.drawings")) == 2
+        runs = []
+        ag = agent_mod.Agent(actor="u_operator", role="operator")
+        ag.pending = {"name": "compare_drawing_revisions", "direct": True,
+                      "tool": {"fn": lambda a: runs.append(a) or {"ok": True},
+                               "requires_approval": True},
+                      "arguments": {"rev_a": "A.pdf", "rev_b": "B.pdf"}}
+        ag.approve(actor=f"u_{role}", role=role)
+        assert bool(runs) == _allowed("tool.drawings", role), role
 
 
 def test_matrix_approve(monkeypatch, audit_file):

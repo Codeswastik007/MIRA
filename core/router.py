@@ -51,10 +51,18 @@ TASKS: dict[str, dict[str, Any]] = {
                "requires": ("vision",), "dim": "vision", "pref": "vision"},
     "embed": {"label": "Embeddings", "requires": ("embed",), "dim": "embed",
               "pref": "embed"},
+    # Comparing two revisions of a drawing is deterministic (core/revdiff.py)
+    # and run by a tool. The model only has to call it and relay the result,
+    # so this needs a tool-calling chat model - never a vision model.
+    "drawing_diff": {"label": "Drawing revision comparison",
+                     "requires": ("chat",), "dim": "reasoning",
+                     "pref": "chat"},
 }
+# Other names callers use for a task type.
+TASK_ALIASES = {"drafting": "summarize"}
 # When two task types score the same, the more specific one wins.
-_TIE_ORDER = ["vision", "code", "calculation", "extraction", "summarize",
-              "doc_qa"]
+_TIE_ORDER = ["drawing_diff", "vision", "code", "calculation", "extraction",
+              "summarize", "doc_qa"]
 _PLACEMENT_SPEED = {"resident": 1.0, "gpu": 1.0, "resident-split": 0.6,
                     "gpu+cpu": 0.6, "cpu": 0.45}
 # Placements where every layer is on the GPU. The router prefers these over
@@ -94,6 +102,18 @@ def effective_capabilities(spec: registry.ModelSpec,
 # Classification (deterministic rules first)
 # ---------------------------------------------------------------------------
 _RULES: dict[str, list[tuple[str, float]]] = {
+    # "Compare these drawing revisions", "what changed between Rev A and Rev
+    # B of PID-CDU2-007", "diff the two P&IDs". Weighted to beat the vision
+    # words these requests also contain, even with an image attached.
+    "drawing_diff": [
+        (r"\b(compare|comparison|diff|difference|differences|what changed|"
+         r"changes? between|redline)\b[^.?!]{0,60}\b(revisions?|revs?|"
+         r"drawings?|p&ids?|pids?|sheets?)\b", 12),
+        (r"\brev(ision)?\.?\s*[a-z0-9]{1,2}\b[^.?!]{0,30}\b(to|and|vs\.?|"
+         r"versus|against)\s+rev(ision)?\.?\s*[a-z0-9]{1,2}\b", 6),
+        (r"\b(draft|raise|prepare|write)\b[^.?!]{0,30}\bmoc\b[^.?!]{0,60}"
+         r"\b(revision|drawing|p&id|diff|change ?list)\b", 12),
+    ],
     "code": [
         # An explicit request for code outranks the maths words it contains
         # ("write a function to compute the average" is code generation).
@@ -210,7 +230,12 @@ def classify(text: str, *, has_image: bool = False,
                               f"{m}" for m in matched["calculation"][:1]]
         scores["calculation"] = 0.0
         matched["calculation"] = []
-    if has_image:
+    if scores["drawing_diff"]:
+        # A revision comparison is done by core/revdiff.py, not by reading
+        # the drawings with a vision model - attached or not.
+        scores["vision"] = 0
+        matched["vision"] = []
+    elif has_image:
         scores["vision"] += 10
         matched["vision"].append("<image attached>")
     else:
@@ -385,6 +410,7 @@ def route(task: str, *, need_tools: bool = False,
           log: bool = True, actor: str = "router") -> Decision:
     """Choose the model for `task`. Never raises for a routing outcome:
     'unavailable' is a Decision too."""
+    task = TASK_ALIASES.get(task, task)
     if task not in TASKS:
         raise ValueError(f"Unknown task type '{task}'")
     t = TASKS[task]

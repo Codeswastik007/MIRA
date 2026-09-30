@@ -82,9 +82,21 @@ def classify_moc_category(change_list: dict, *,
       * instrument added/removed                                   -> control
     """
     changes = change_list.get("changes", [])
+    ra, rb = change_list.get("rev_a") or {}, change_list.get("rev_b") or {}
+    context = (f"Drawing {ra.get('drawing_no') or '?'} Rev "
+               f"{ra.get('revision') or '?'} -> Rev {rb.get('revision') or '?'}"
+               f"; title-block status {ra.get('status') or '?'} -> "
+               f"{rb.get('status') or '?'}")
+    # Nothing on the drawing says "temporary": then a model's "Temporary"
+    # is a guess (llama3.2:3b made it on the live run) and is not accepted.
+    says_temporary = "temporar" in (context + " ".join(
+        c.get("summary", "") for c in changes)).lower()
     if llm is not None:
         prompt = ("Classify this drawing revision into exactly one Management "
                   "of Change category. Answer with the category text only.\n"
+                  "A revised drawing is a permanent change unless the drawing "
+                  "or the changes say it is temporary.\n"
+                  + context + "\n"
                   "Categories:\n" + "\n".join(f"- {c}" for c in MOC_CATEGORIES)
                   + "\nChanges:\n" + "\n".join(f"- {c.get('summary', '')}"
                                               for c in changes))
@@ -95,13 +107,16 @@ def classify_moc_category(change_list: dict, *,
         else:
             err = ""
         hits = [c for c in MOC_CATEGORIES if c.lower() in answer.lower()]
-        if len(hits) == 1:
+        if len(hits) == 1 and (says_temporary
+                               or not hits[0].startswith("Temporary")):
             return {"category": hits[0], "method": "llm",
                     "rationale": "Model classification, to be confirmed by "
                                  "the originator."}
-        fallback_note = ("model answer rejected (did not name exactly one "
-                         "category)" if not err else f"model call failed: "
-                                                     f"{err}")
+        fallback_note = (
+            f"model call failed: {err}" if err else
+            "model answer rejected (it chose a Temporary category but "
+            "nothing on the drawing says temporary)" if len(hits) == 1 else
+            "model answer rejected (did not name exactly one category)")
     else:
         fallback_note = ""
 
@@ -149,6 +164,11 @@ _CHECKLIST = {
 }
 
 
+ELEMENT_NOUN_Q = {"relief": "relief device", "valve": "valve",
+                  "instrument": "instrument and tag", "line": "line and "
+                  "piping"}
+
+
 def retrieve_clauses(change_list: dict, *,
                      search: Callable[[str, int], list[dict]] | None = None,
                      k: int = 2) -> list[dict]:
@@ -161,12 +181,22 @@ def retrieve_clauses(change_list: dict, *,
     nothing) a generic checklist per element type is returned instead,
     labelled as such: never presented as a retrieved clause.
     """
-    queries = []
+    # One query per element type, worded like a procedure clause ("relief
+    # device changes - requirements"): the tag numbers themselves appear in
+    # no procedure, and querying by them ranked the wrong clauses first.
+    by_class: dict[str, list[str]] = {}
     for ch in change_list.get("changes", []):
         for t in _change_tags(ch):
-            cls = element_class(t)
-            queries.append((t, cls, f"{t} {cls} management of change "
-                                    "requirements"))
+            by_class.setdefault(element_class(t), []).append(t)
+    queries = [(", ".join(dict.fromkeys(tags)), cls,
+                f"{ELEMENT_NOUN_Q.get(cls, cls)} changes requirements "
+                "management of change")
+               for cls, tags in by_class.items()]
+    if queries:
+        queries += [("all changes", "screening", "hazard screening HAZOP "
+                     "requirement guidewords"),
+                    ("all changes", "approval", "approval authority risk "
+                     "rank category")]
     out: list[dict] = []
     seen: set[str] = set()
     if search is not None:
@@ -189,6 +219,92 @@ def retrieve_clauses(change_list: dict, *,
         for item in _CHECKLIST[cls]:
             out.append({"for": cls, "reference": item, "excerpt": "",
                         "method": "checklist (not retrieved)"})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The hooks, wired to the router and the knowledge base
+# ---------------------------------------------------------------------------
+def routed_hooks(*, actor: str = "moc_draft"
+                 ) -> tuple[Callable[[str], str] | None,
+                            Callable[[str, int], list[dict]], str | None]:
+    """(classify_llm, clause_search, model) for make_moc_draft.
+
+    classify_llm asks the model the router picks for "drafting" (audited as
+    a router.decision); None when no model can draft, so the rules decide.
+    clause_search is kb.search, restricted to config.MOC_CLAUSE_SOURCES when
+    that lists documents, so section 9 cites procedure clauses rather than
+    whatever else mentions the tag."""
+    from core import kb, llm, router
+    d = router.route("drafting", actor=actor)
+
+    def classify(prompt: str) -> str:
+        r = llm.chat([{"role": "user", "content": prompt}], model=d.model,
+                     temperature=0.0, num_predict=40)
+        return r.get("content") or ""
+
+    sources = list(getattr(config, "MOC_CLAUSE_SOURCES", []) or [])
+
+    def search(query: str, k: int) -> list[dict]:
+        hits = kb.search(query, k=max(6, 3 * k), doc_filter=sources or None)
+        return best_clauses(hits, query, k)
+
+    return (classify if d.model else None), search, d.model
+
+
+_CLAUSE_START = re.compile(r"(?m)^(\d{1,2}(?:\.\d{1,2})?)\.?\s+(?=[A-Z])")
+_QUERY_STOP = {"changes", "change", "requirements", "requirement",
+               "management", "and", "the", "for"}
+
+
+def best_clauses(hits: list[dict], query: str, k: int) -> list[dict]:
+    """The numbered clauses inside retrieved passages that best match the
+    query, each cited by document, page and clause number.
+
+    A passage (chunk) often holds the end of one clause and the start of
+    the next, and its section label is the last heading in it, so citing
+    the passage as-is pointed reviewers at the wrong clause. Each passage is
+    split at its numbered clause headings ("6.1 Relief device changes",
+    "4.2 HAZOP requirement: ..."), and the clause whose heading and text
+    share the most words with the query is returned. Deterministic."""
+    words = {w for w in re.findall(r"[a-z]{3,}", query.lower())
+             if w not in _QUERY_STOP}
+    scored: list[tuple[float, int, dict]] = []
+    for rank, h in enumerate(hits):
+        text = h.get("text") or h.get("body") or ""
+        if text.startswith("[") and "\n" in text:        # chunk header line
+            text = text.split("\n", 1)[1]
+        where = (h.get("citation") or "").split(" (")[0].strip()
+        if not where:
+            continue
+        starts = [m.start() for m in _CLAUSE_START.finditer(text)]
+        for i, s in enumerate(starts):
+            part = text[s: starts[i + 1] if i + 1 < len(starts) else None]
+            head = part.split("\n", 1)[0]
+            num = _CLAUSE_START.match(part).group(1)
+            title = re.split(r"[:.]\s", head[len(num):].lstrip(". "),
+                             maxsplit=1)[0]
+            body = " ".join(part.split())
+            hw = set(re.findall(r"[a-z]{3,}", head.lower()))
+            bw = set(re.findall(r"[a-z]{3,}", body.lower()))
+            score = 3 * len(words & hw) + len(words & bw)
+            if score and len(body.split()) >= 8:
+                scored.append((score, -rank, {
+                    "citation": f"{where} §{num} {title[:70]}".strip(),
+                    "body": body, "text": body,
+                    "_clause": (where.split()[0], num)}))
+    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    out, seen = [], set()
+    top = scored[0][0] if scored else 0
+    for score, _, c in scored:
+        # The same clause found in two overlapping passages is one clause;
+        # a much weaker runner-up is noise, not a second reference.
+        if c["_clause"] in seen or score < 0.6 * top:
+            continue
+        seen.add(c.pop("_clause"))
+        out.append(c)
+        if len(out) >= k:
+            break
     return out
 
 

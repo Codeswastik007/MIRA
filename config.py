@@ -22,6 +22,8 @@ EVAL = DATA / "eval"                    # golden question set
 GENERATED = DATA / "generated"          # docx/xlsx/pptx/png the agent produces
 LOGS = DATA / "logs"                    # hash-chained audit trail
 SANDBOX = DATA / "sandbox"              # scratch space for executed code
+DRAWINGS = DATA / "drawings"            # sample P&ID revisions (make_pid_revisions.py)
+DRAWING_UPLOADS = DATA / "drawing_uploads"  # Rev A/B added on the Drawings page, per user
 
 for _p in (DATA, DOCUMENTS, UPLOADS, INDEX, EVAL, GENERATED, LOGS, SANDBOX):
     _p.mkdir(parents=True, exist_ok=True)
@@ -116,6 +118,30 @@ OCR_LANG = "eng"
 # and drawings with core/vision.py: OCR plus a tiled transcription by the
 # routed vision model. Off = OCR only (faster; no vision model needed).
 INDEX_WITH_VISION = os.environ.get("SIH_INDEX_WITH_VISION", "1") != "0"
+
+# Drawing revision comparison (core/revdiff.py). Deterministic: these set
+# how strict alignment is and how small a change may be; no model is
+# involved.
+REVDIFF_DPI = 300                  # PDF rasterisation
+REVDIFF_ALIGN_MAX_SIDE = 2400      # feature matching runs on a downscaled copy
+REVDIFF_ORB_FEATURES = 8000
+REVDIFF_MIN_INLIERS = 40
+REVDIFF_MIN_INLIER_RATIO = 0.30
+REVDIFF_MAX_REPROJ_PX = 3.0        # full-resolution px, RMS over inliers
+REVDIFF_MIN_INK_OVERLAP = 0.80     # below this the drawings are not the same
+REVDIFF_GOOD_INK_OVERLAP = 0.93
+REVDIFF_TOLERANCE_MM = 0.35        # alignment-quality check, and the most
+                                   # positional slack the diff may use
+REVDIFF_MIN_COMPONENT_PX = 20      # speckle filter
+REVDIFF_MIN_REGION_MM2 = 0.5       # a change smaller than this is ignored
+REVDIFF_MERGE_GAP_MM = 6.0         # components closer than this are one change
+REVDIFF_OCR_MARGIN_MM = 8.0        # text read around a region
+REVDIFF_ADDED_MAX_RATIO = 0.30     # removed/(added+removed) below -> added
+REVDIFF_REMOVED_MIN_RATIO = 0.70   # ... above -> removed; between -> modified
+OCR_MAX_GLYPH_MM = 6.0             # bigger connected ink isn't a character
+# Documents a drafted MOC request (core/moc_draft.py) cites its clauses
+# from; empty = the whole corpus.
+MOC_CLAUSE_SOURCES = ["MOC-GUIDE-001"]
 # Windows installs Tesseract here by default. Left as None = "find it on PATH".
 TESSERACT_CMD = os.environ.get("SIH_TESSERACT_CMD") or None
 TESSERACT_WINDOWS_GUESSES = [

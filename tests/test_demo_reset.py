@@ -66,7 +66,9 @@ def test_reset_moves_state_rebuilds_and_is_ready():
 
     meta = json.loads((data / "index" / "index_meta.json").read_text(
         encoding="utf-8"))
-    assert meta["failed"] == [] and meta["documents"] == 13
+    corpus = json.loads((REPO_DOCUMENTS / "manifest.json").read_text(
+        encoding="utf-8"))["document_count"]
+    assert meta["failed"] == [] and meta["documents"] == corpus == 14
 
     import bcrypt
     con = sqlite3.connect(data / "accounts.db")

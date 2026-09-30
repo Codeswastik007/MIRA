@@ -156,6 +156,8 @@ DOCS = {
                  "title": "CDU-2 Operator Competency and Certification Matrix"},
     "std": {"id": "ENG-STD-SUMM-119",
             "title": "Internal Engineering Summary - Hot Service Pump Requirements"},
+    "mocgdl": {"id": "MOC-GUIDE-001",
+               "title": "MOC Procedure Guidance (synthetic)"},
     "handover": {"id": "SHL-2026-08-27", "date": "2026-08-27",
                  "title": "CDU-2 Shift Handover Log - Night Shift"},
     "pid": {"id": "PID-CDU2-003",
@@ -711,3 +713,180 @@ GOLDEN_QUESTIONS = [
 def unit_header() -> str:
     """Common header line used on every generated document."""
     return f"{PLANT['company']} | {PLANT['site']} | {PLANT['unit_name']}"
+
+
+# ---------------------------------------------------------------------------
+# MOC procedure guidance (synthetic, written for this prototype). Names
+# OISD-GDN-178 as the governing reference; no text is taken from it.
+# ---------------------------------------------------------------------------
+MOC_GUIDANCE = {
+    "scope": [
+        ("1.1", "This guidance describes how a change to plant hardware, "
+                "operating conditions, instrumentation, control logic or a "
+                "controlling document in CDU-2 is proposed, assessed, "
+                "approved, carried out and closed. It covers permanent, "
+                "temporary and emergency changes."),
+        ("1.2", "Governing reference: OISD-GDN-178 (Management of Change). "
+                "This is a site-level working summary written for the "
+                "prototype; where it differs from the governing guideline or "
+                "a statutory requirement, those prevail."),
+        ("1.3", "A replacement in kind - same specification, same design "
+                "conditions, same function - is not a change and is handled "
+                "by a work order. When it is not clear whether something is "
+                "a replacement in kind, raise an MOC."),
+    ],
+    "categories": [
+        ("Permanent - Engineering / Hardware",
+         "Equipment, piping, valves or relief devices added, removed or "
+         "altered; design pressure, temperature or metallurgy changed.",
+         "Adding an isolation valve; removing a drain line; a new relief "
+         "valve on a vessel.", "Until superseded"),
+        ("Permanent - Instrumentation / Control",
+         "Instruments added or removed; ranges, alarms, trips, interlocks or "
+         "control logic changed.",
+         "A new flow transmitter; an alarm set point moved.",
+         "Until superseded"),
+        ("Permanent - Documentation / Tag change",
+         "Tag renumbering or drawing corrections that leave the installed "
+         "plant unchanged.",
+         "A control loop renumbered; a line number corrected on the P&ID.",
+         "Until superseded"),
+        ("Temporary - Engineering / Hardware",
+         "Any hardware or control change made for a fixed period.",
+         "A temporary bypass; a hose connection for a campaign.",
+         "90 days; one extension of up to 90 days, re-approved"),
+        ("Emergency",
+         "A change needed at once to prevent harm to people, plant or the "
+         "environment.",
+         "A temporary clamp on a leaking flange.",
+         "Retrospective MOC within 7 days"),
+    ],
+    "initiation": [
+        ("3.1", "Any employee may originate an MOC. The request states what "
+                "will change and why, shows the existing and proposed "
+                "arrangement (a marked-up drawing or a comparison of drawing "
+                "revisions), lists every affected tag and proposes a "
+                "category."),
+        ("3.2", "The MOC coordinator registers the request and assigns a "
+                "number of the form MOC-YYYY-NNNN within two working days."),
+        ("3.3", "The originator and the area in-charge rank the risk on the "
+                "site four-by-four matrix as Low, Medium, High or Very High. "
+                "The rank decides the approval authority (section 9)."),
+    ],
+    "screening": [
+        ("4.1", "Hazard screening: every Permanent Engineering / Hardware and "
+                "Permanent Instrumentation / Control change is screened item "
+                "by item with the guidewords No, More, Less, Reverse and "
+                "Other than. Causes, consequences and existing safeguards "
+                "are recorded for each prompt, or N/A with a reason."),
+        ("4.2", "HAZOP requirement: a full HAZOP of the affected node is "
+                "needed when screening finds a credible High or Very High "
+                "scenario, when a relief device, trip or interlock is added, "
+                "removed or re-set, or when the change moves the design "
+                "envelope."),
+        ("4.3", "A Documentation / Tag change is screened only to confirm "
+                "that no installed hardware or configuration changes."),
+        ("4.4", "HAZOP and screening actions are closed, or the residual "
+                "risk formally accepted by the approval authority, before "
+                "commissioning."),
+    ],
+    "reviews": [
+        ("Process", "Every change."),
+        ("Safety", "Every change except Documentation / Tag changes."),
+        ("Mechanical / Piping", "Piping, valves, relief devices and "
+                                "equipment."),
+        ("Instrumentation / Control", "Instruments, alarms, trips, "
+                                      "interlocks; set-pressure verification "
+                                      "of relief devices."),
+        ("Inspection", "New or relocated relief devices and any "
+                       "pressure-retaining part."),
+        ("Operations", "Every change: operating procedures and shift "
+                       "training."),
+        ("Fire and Safety", "Changes that affect fire protection or the "
+                            "flare load."),
+    ],
+    "elements": [
+        ("6.1", "Relief device changes - requirements",
+         "Adding, removing, relocating or re-setting a pressure relief valve "
+         "(PSV or PRV) needs a relief study naming the governing case and "
+         "the required capacity; a check that the flare header and "
+         "knock-out drum can accept the added relief load; inlet pressure "
+         "loss below 3% of set pressure and built-up back pressure within "
+         "the valve rating; an entry in the PSV register with its test "
+         "interval. No block valve may sit under or over a relief valve "
+         "unless it is car-sealed open and listed in the car-seal register."),
+        ("6.2", "Valve changes - requirements",
+         "A new isolation or control valve must match the specification of "
+         "the line's piping class. Its normal position (open or closed) is "
+         "shown on the P&ID. A valve that isolates a relief path, a drain "
+         "or an instrument is locked or car-sealed and recorded in the "
+         "car-seal register. Operating procedures are updated with the "
+         "isolation steps for the valve."),
+        ("6.3", "Instrument and tag changes - requirements",
+         "When an instrument is added, removed or re-tagged, the instrument "
+         "index and loop diagram are updated, and the DCS tag, alarm list "
+         "and trip matrix are changed under the same MOC. A loop check and "
+         "a function test are done before handover to operations. A "
+         "retired tag number is not reused for five years."),
+        ("6.4", "Line and piping changes - requirements",
+         "A line that is added or removed is updated in the line list "
+         "(size, fluid code, line number, piping class). Dead legs longer "
+         "than three pipe diameters are avoided or justified. A removed "
+         "line is positively isolated with a blind at the header and the "
+         "blind is recorded. The drain and vent arrangement is re-checked, "
+         "and new pressure piping is hydrotested before use."),
+        ("6.5", "Drawing revisions",
+         "Changes are shown by comparing the issued revision of each "
+         "drawing with the proposed revision. Every change is numbered and "
+         "traceable to the MOC. The P&ID is re-issued as-built within 30 "
+         "days of commissioning."),
+    ],
+    "documents": [
+        ("P&ID", "Always, for any hardware or tag change."),
+        ("Line list", "A line added, removed or re-specified; any relief "
+                      "device change."),
+        ("Instrument index and loop diagrams", "An instrument added, "
+                                               "removed or re-tagged."),
+        ("Alarm list / DCS database", "Tags, alarms or trips changed."),
+        ("Operating procedures", "Any change operators isolate, drain, "
+                                 "start or stop."),
+        ("PSV register and relief study", "Any relief device change."),
+        ("Car-seal register", "A locked or car-sealed valve added or "
+                              "removed."),
+        ("Maintenance plan and spares", "New equipment or a new valve "
+                                        "type."),
+        ("Training records", "Every change that alters an operator task."),
+    ],
+    "pssr": [
+        ("8.1", "Pre-startup safety review: before commissioning, the PSSR "
+                "checklist confirms the change is installed as approved, "
+                "screening and HAZOP actions are closed, procedures are "
+                "issued and every shift has signed a briefing record."),
+        ("8.2", "A temporary change carries a tag on the hardware showing "
+                "its MOC number and removal date."),
+    ],
+    "approval": [
+        ("Documentation / Tag change", "Any", "Area in-charge (process)"),
+        ("Permanent (Engineering or Instrumentation)", "Low or Medium",
+         "Unit head (Plant Manager, CDU-2)"),
+        ("Permanent (Engineering or Instrumentation)", "High",
+         "Unit head and Head of Technical Services"),
+        ("Permanent (Engineering or Instrumentation)", "Very High",
+         "Refinery head"),
+        ("Temporary", "Any", "Unit head; an extension by Head of Technical "
+                             "Services"),
+        ("Emergency", "-", "Shift in-charge authorises; unit head approves "
+                           "retrospectively within 7 days"),
+    ],
+    "approval_note": ("Approval authority: the Fire and Safety head also "
+                      "concurs for every High or Very High change and for "
+                      "every relief device change."),
+    "closeout": [
+        ("10.1", "Close-out: an MOC is closed when the as-built documents "
+                 "are issued, the PSSR is signed, any temporary change is "
+                 "removed or converted, and training is recorded."),
+        ("10.2", "The coordinator closes the MOC within 30 days of "
+                 "commissioning. MOCs open for more than 90 days are "
+                 "reviewed at the monthly safety committee."),
+    ],
+}

@@ -50,6 +50,9 @@ BUILDERS = [
      "something to reason with rather than only facts to recite."),
     (O.build_moc, "moc", "Management of Change", "docx",
      "DOCX path. Holds the approval status and the procurement blocker."),
+    (P.build_moc_guidance, "mocgdl", "Procedure Guidance", "native_text",
+     "The site MOC procedure (synthetic). Gives a drafted MOC request real "
+     "clauses to cite: categories, screening, reviews, approval authority."),
     (O.build_vib_xlsx, "vib", "Condition Monitoring Log", "xlsx",
      "The numeric substrate for the sandbox calculation demo (trend slope, "
      "limit breaches). Includes an embedded chart."),

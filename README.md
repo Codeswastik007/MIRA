@@ -135,6 +135,34 @@ If it still shows `OLLAMA_FLASH_ATTENTION:false` or an empty `OLLAMA_KV_CACHE_TY
 
 **Laptops with a small NVIDIA GPU:** set your browser to the integrated GPU (Windows Settings → Display → Graphics). A browser on the NVIDIA GPU can hold about 1 GB of VRAM.
 
+## Drawings page: revision comparison and draft MOC
+
+**Drawings** (sidebar) compares two revisions of one drawing and drafts a Management of Change request from what changed. No model decides what changed. `core/revdiff.py` aligns Rev B onto Rev A (ORB + RANSAC, refined with ECC), then takes the pixel difference, and reads tags from the PDF text layer or by OCR.
+
+1. **Choose two revisions.** Either upload Rev A and Rev B (PDF, PNG, JPG, TIF or BMP; a scan works), or click **Use the sample revisions**.
+2. **Compare.** The request waits at the approval gate; approve it. You get:
+   - a redlined overlay: green added, red removed, orange modified, with numbered callouts;
+   - the change table;
+   - a downloadable redline PDF.
+
+   If the two files are not revisions of the same drawing, the comparison is **refused**. You see the reason and the alignment numbers (e.g. how much of the linework agrees), never a change list.
+3. **Draft MOC.** This also waits for approval. It writes a DRAFT MOC request (DOCX):
+   - every change with a redline thumbnail;
+   - the affected tags, HAZOP screening prompts, documents to update, reviews and approval route;
+   - section 9 cites the clauses of the site MOC procedure (`MOC-GUIDE-001`, synthetic) that apply to each kind of change.
+
+   The originator is your display name. The change category comes from the drafting model the router picks; a "Temporary" answer is rejected unless the drawing says temporary, and the rules decide if the model's answer is rejected.
+
+Both steps need the **Operator** (or Admin) role. An Employee is refused, and the refusal is recorded in the audit trail. Uploads and results belong to your user and the page's own "Drawing comparison" chat. In a chat, a request like "compare these drawing revisions" is routed to the same tools.
+
+The sample pair is a synthetic P&ID with four known changes: an added valve HV-2131, a new PSV-2142, FIC-2105 renamed FIC-2115, and a removed drain line. It also includes a skewed "scan" of Rev B and an unrelated drawing for the refusal case. To regenerate them yourself:
+
+```bash
+python scripts/make_pid_revisions.py
+```
+
+It writes to `data/drawings/` (or pass an output folder), including `PID-CDU2-007_ground_truth.json` with every deliberate change. The comparison's thresholds are the `REVDIFF_*` settings in `config.py`.
+
 ## Project structure
 
 ```
@@ -153,7 +181,8 @@ If it still shows `OLLAMA_FLASH_ATTENTION:false` or an empty `OLLAMA_KV_CACHE_TY
 │   ├── corpus_spec.py
 │   ├── build_pdfs.py
 │   ├── build_office.py
-│   └── build_scanned.py
+│   ├── build_scanned.py
+│   └── make_pid_revisions.py  Sample P&ID revision pair (+ scan, unrelated sheet, ground truth)
 ├── docs/                      Pitch materials (judge Q&A, pitch script, etc.)
 └── data/                      Runtime-generated — gitignored, not in the repo
 ```

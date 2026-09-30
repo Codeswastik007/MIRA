@@ -707,3 +707,56 @@ def build_std_summary():
         [16 * mm, 48 * mm, 84 * mm, 26 * mm]))
     return build_pdf(f"{d['id']}_Hot_Service_Pump_Practice.pdf", d["id"],
                      d["title"], st)
+
+
+# ===========================================================================
+# MOC procedure guidance (native text PDF, numbered clauses)
+# ===========================================================================
+def build_moc_guidance():
+    d = S.DOCS["mocgdl"]
+    G = S.MOC_GUIDANCE
+    st = []
+    st += head("MANAGEMENT OF CHANGE - PROCEDURE GUIDANCE",
+               f"{d['id']} &nbsp;|&nbsp; {d['title']}")
+    st.append(meta_table([
+        ("Document No.", d["id"], "Issue", "Issue 1, 2026-05-15"),
+        ("Owner", "Technical Services, MOC coordinator",
+         "Governing reference", "OISD-GDN-178 (Management of Change)"),
+    ]))
+    st.append(Spacer(1, 6))
+    st.append(Paragraph(
+        "Synthetic document written for the SIH26117 prototype. It follows "
+        "the structure of a refinery MOC procedure but its wording and "
+        "limits are illustrative, not taken from any standard.", ST["warn"]))
+
+    def clauses(title, rows):
+        st.append(Paragraph(title, ST["h1"]))
+        for num, text in rows:
+            st.append(Paragraph(f"<b>{num}</b> &nbsp;{text}", ST["body"]))
+
+    clauses("1. PURPOSE AND SCOPE", G["scope"])
+    st.append(Paragraph("2. CHANGE CATEGORIES", ST["h1"]))
+    st.append(grid_table(["Category", "Covers", "Examples", "Duration"],
+                         G["categories"],
+                         [38 * mm, 58 * mm, 48 * mm, 30 * mm]))
+    clauses("3. INITIATION, REGISTRATION AND RISK RANKING", G["initiation"])
+    clauses("4. HAZARD SCREENING AND HAZOP", G["screening"])
+    st.append(Paragraph("5. REQUIRED REVIEWS", ST["h1"]))
+    st.append(grid_table(["Discipline", "Review required for"],
+                         G["reviews"], [50 * mm, 124 * mm]))
+    st.append(Paragraph("6. REQUIREMENTS BY ELEMENT TYPE", ST["h1"]))
+    for num, title, text in G["elements"]:
+        st.append(Paragraph(f"{num} {title}", ST["h2"]))
+        st.append(Paragraph(text, ST["body"]))
+    st.append(Paragraph("7. DOCUMENTS TO UPDATE", ST["h1"]))
+    st.append(grid_table(["Document", "Update when"], G["documents"],
+                         [60 * mm, 114 * mm]))
+    clauses("8. PRE-STARTUP SAFETY REVIEW AND TRAINING", G["pssr"])
+    st.append(Paragraph("9. APPROVAL AUTHORITY", ST["h1"]))
+    st.append(grid_table(["Category", "Risk rank", "Approved by"],
+                         G["approval"], [64 * mm, 30 * mm, 80 * mm]))
+    st.append(Spacer(1, 4))
+    st.append(Paragraph(G["approval_note"], ST["body"]))
+    clauses("10. CLOSE-OUT", G["closeout"])
+    return build_pdf(f"{d['id']}_MOC_Procedure_Guidance.pdf", d["id"],
+                     d["title"], st)

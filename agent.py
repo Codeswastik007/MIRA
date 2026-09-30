@@ -33,10 +33,12 @@ from __future__ import annotations
 
 import json
 import textwrap
+from pathlib import Path
 from typing import Any
 
 import config
-from core import audit, chatstore, kb, llm, outputs, rbac, sandbox
+from core import (audit, chatstore, drawings, kb, llm, outputs, rbac,
+                  sandbox)
 
 # ---------------------------------------------------------------------------
 # Tool schemas (the JSON-schema shape Ollama's /api/chat tools field expects)
@@ -264,6 +266,61 @@ _SCHEMA_CHART = {
 }
 
 
+_SCHEMA_COMPARE = {
+    "type": "function",
+    "function": {
+        "name": "compare_drawing_revisions",
+        "description": (
+            "Compare two revisions of the same drawing (e.g. a P&ID Rev A and "
+            "Rev B) and list what changed: added, removed and modified items "
+            "with their tags, plus a redlined overlay. The comparison is "
+            "deterministic (image alignment and pixel difference, text layer "
+            "or OCR for tags); use it for ANY request to compare drawing "
+            "revisions - never describe drawing changes yourself. If it "
+            "refuses (poor alignment, different drawing numbers), report the "
+            "reason exactly as given. Pauses for a human's approval before "
+            "it writes the overlay files."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "rev_a": {"type": "string",
+                          "description": "File name of the older revision, "
+                                         "e.g. PID-CDU2-007_RevA.pdf"},
+                "rev_b": {"type": "string",
+                          "description": "File name of the newer revision, "
+                                         "e.g. PID-CDU2-007_RevB.pdf"},
+            },
+            "required": ["rev_a", "rev_b"],
+        },
+    },
+}
+
+_SCHEMA_MOC = {
+    "type": "function",
+    "function": {
+        "name": "draft_moc_from_revision_diff",
+        "description": (
+            "Write a DRAFT Management of Change request (Word) from a "
+            "drawing comparison: every change with a redline thumbnail, the "
+            "affected tags, HAZOP screening prompts, documents to update, "
+            "required reviews and cited procedure clauses. Pass the "
+            "changelist file name returned by compare_drawing_revisions. "
+            "Pauses for a human's approval before it writes the file."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "changelist": {"type": "string",
+                               "description": "The 'changelist' value from "
+                                              "compare_drawing_revisions."},
+            },
+            "required": ["changelist"],
+        },
+    },
+}
+
+
 # ---------------------------------------------------------------------------
 # System prompt
 # ---------------------------------------------------------------------------
@@ -271,7 +328,9 @@ def _system_prompt(role: str = "operator") -> str:
     restricted = [what for p, what in (
         ("tool.run_code", "run calculations"),
         ("tool.generate_files", "create files (Word, PDF, PowerPoint, "
-                                "Excel, charts)")) if not rbac.can(role, p)]
+                                "Excel, charts)"),
+        ("tool.drawings", "compare drawing revisions or draft MOC requests")
+    ) if not rbac.can(role, p)]
     limits = ""
     if restricted:
         limits = ("\n\nThe person you are helping has the " + role + " role, "
@@ -305,6 +364,12 @@ def _system_prompt(role: str = "operator") -> str:
 
         For arithmetic, statistics, unit conversions or trend calculations,
         call run_python_calculation rather than computing it yourself.
+
+        To compare two revisions of a drawing, call
+        compare_drawing_revisions with the two file names; to turn its result
+        into a draft MOC request, call draft_moc_from_revision_diff with the
+        changelist it returned. Report their results as given - in
+        particular, a refusal reason word for word.
 
         Only call generate_document, generate_spreadsheet or generate_chart
         when the person clearly asks for a file, a report, a chart, or
@@ -391,7 +456,9 @@ def _hits_payload(hits: list[dict], budget: int | None = None) -> dict:
 # Tools that execute code or write files. Every one of these must be
 # approval-gated; core.status.approval_badge() checks that it is.
 SIDE_EFFECT_TOOLS = ("run_python_calculation", "generate_document",
-                     "generate_spreadsheet", "generate_chart")
+                     "generate_spreadsheet", "generate_chart",
+                     "compare_drawing_revisions",
+                     "draft_moc_from_revision_diff")
 
 
 # ---------------------------------------------------------------------------
@@ -404,7 +471,7 @@ class Agent:
 
     def __init__(self, *, force_model: str | None = None,
                  actor: str = "agent", role: str = "employee",
-                 chat_id: str = "") -> None:
+                 chat_id: str = "", display_name: str = "") -> None:
         # The role decides which tools this conversation may use
         # (core/rbac.py). It defaults to the least privileged one; the app
         # passes the signed-in user's role, scripts pass theirs explicitly.
@@ -430,6 +497,9 @@ class Agent:
                              "tokens_per_s": 0.0}
         self.force_model = force_model
         self.actor = actor
+        # The signed-in user's name as it goes on a form (MOC originator).
+        self.display_name = display_name
+        self.last_changelist: str | None = None
 
         # Bound per-instance so each tool can reach self.last_citations /
         # self.last_question without any module-level global state.
@@ -466,6 +536,14 @@ class Agent:
                 "schema": _SCHEMA_CHART, "requires_approval": True,
                 "fn": self._tool_chart,
             },
+            "compare_drawing_revisions": {
+                "schema": _SCHEMA_COMPARE, "requires_approval": True,
+                "fn": self._tool_compare_drawings,
+            },
+            "draft_moc_from_revision_diff": {
+                "schema": _SCHEMA_MOC, "requires_approval": True,
+                "fn": self._tool_draft_moc,
+            },
         }
 
     def tool_schemas(self) -> list[dict]:
@@ -499,7 +577,7 @@ class Agent:
                                               "chat_id": self.chat_id}):
             return None
         return {"error": f"Not permitted: the {role} role may not "
-                         f"{rbac.label(perm).lower()}. Do not call {name} "
+                         f"{rbac.phrase(perm)}. Do not call {name} "
                          f"again. Answer in text, and say that an operator "
                          f"or administrator can produce this.",
                 "denied": True}
@@ -551,7 +629,8 @@ class Agent:
     def _route(self) -> dict | None:
         return self.decision.brief() if self.decision else None
 
-    def approve(self, actor: str, role: str | None = None) -> list[dict]:
+    def approve(self, actor: str, role: str | None = None,
+                resume: bool | None = None) -> list[dict]:
         """`actor` (the signed-in username) clicked Approve on the pending
         tool call. Recorded by name: an approval is a person's decision.
         The approver's role (default: this conversation's) must allow both
@@ -560,6 +639,8 @@ class Agent:
             return []
         name, tool, arguments = (self.pending["name"], self.pending["tool"],
                                  self.pending["arguments"])
+        if resume is None:           # a page's request has no model to resume
+            resume = not self.pending.get("direct")
         role = role or self.role
         if not rbac.check(role, "tool.approve", actor=actor,
                           detail={"tool": name, "chat_id": self.chat_id}):
@@ -574,7 +655,8 @@ class Agent:
                                   "content": json.dumps(refusal)})
             events = [{"type": "tool_error", "name": name,
                        "result": refusal}]
-            events.extend(self._advance())
+            if resume:
+                events.extend(self._advance())
             return events
         self.pending = None
         audit.log("agent.tool_approved",
@@ -583,15 +665,19 @@ class Agent:
         events = [{"type": "tool_result", "name": name,
                   "arguments": arguments, "result": result,
                   "was_approved": True}]
-        events.extend(self._advance())
+        if resume:
+            events.extend(self._advance())
         return events
 
-    def reject(self, actor: str, reason: str = "") -> list[dict]:
+    def reject(self, actor: str, reason: str = "",
+               resume: bool | None = None) -> list[dict]:
         """`actor` clicked Reject on the pending tool call. Nothing runs;
         the model is told it was declined and gets a chance to respond."""
         if not self.pending:
             return []
         name, arguments = self.pending["name"], self.pending["arguments"]
+        if resume is None:
+            resume = not self.pending.get("direct")
         self.pending = None
         audit.log("agent.tool_declined",
                   {"tool": name, "arguments": arguments, "reason": reason},
@@ -600,12 +686,35 @@ class Agent:
                   "reason": reason or "Declined by the operator."}
         self.messages.append({"role": "tool", "content": json.dumps(result)})
         events = [{"type": "tool_declined", "name": name, "result": result}]
-        events.extend(self._advance())
+        if resume:
+            events.extend(self._advance())
         return events
 
     def reset(self) -> None:
         self.__init__(force_model=self.force_model, actor=self.actor,
-                      role=self.role, chat_id=self.chat_id)
+                      role=self.role, chat_id=self.chat_id,
+                      display_name=self.display_name)
+
+    def request_tool(self, name: str, arguments: dict) -> list[dict]:
+        """A page (not the model) asks for a gated tool, e.g. the Drawings
+        page's Compare and Draft MOC buttons. Same checks as a model's
+        request: the role is checked (refusal audited) and the call then
+        waits at the approval gate. approve(..., resume=False) runs it
+        without asking a model to continue."""
+        tool = self.tools.get(name)
+        if tool is None:
+            return [{"type": "tool_error", "name": name,
+                     "result": {"error": f"Unknown tool '{name}'"}}]
+        refusal = self._denied(name, arguments, stage="request")
+        if refusal:
+            return [{"type": "tool_error", "name": name, "result": refusal}]
+        self.pending = {"name": name, "tool": tool, "arguments": arguments,
+                        "direct": True}
+        audit.log("agent.approval_requested",
+                  {"tool": name, "arguments": arguments, "via": "page"},
+                  actor=self.actor)
+        return [{"type": "approval_required", "name": name,
+                 "arguments": arguments}]
 
     # -- the loop --------------------------------------------------------
     def _advance(self) -> list[dict]:
@@ -815,7 +924,10 @@ class Agent:
                 if c and c not in self.last_citations:
                     self.last_citations.append(c)
 
-        payload = json.dumps(result, default=str)
+        payload = json.dumps({k: v for k, v in result.items()
+                              if not str(k).startswith("_")}
+                             if isinstance(result, dict) else result,
+                             default=str)
         if len(payload) > config.MAX_TOOL_RESULT_CHARS:
             payload = payload[:config.MAX_TOOL_RESULT_CHARS] + "...[truncated]"
         self.messages.append({"role": "tool", "content": payload})
@@ -898,6 +1010,85 @@ class Agent:
             chart=args.get("chart"), notes=str(args.get("notes") or ""))
         return {"ok": rec["ok"], "path": rec["path"],
                 "filename": rec["filename"], "size_kb": rec["size_kb"]}
+
+    def _tool_compare_drawings(self, args: dict) -> dict:
+        """core/revdiff.py on two revisions named by file name
+        (core/drawings.py resolves names inside this user's uploads and the
+        samples only). A refusal is returned with its reason as-is."""
+        from core import revdiff
+        try:
+            a = drawings.resolve(args.get("rev_a"), username=self.actor,
+                                 chat_id=self.chat_id)
+            b = drawings.resolve(args.get("rev_b"), username=self.actor,
+                                 chat_id=self.chat_id)
+        except FileNotFoundError as exc:
+            return {"error": str(exc)}
+        res = revdiff.compare(a, b, out_dir=drawings.out_dir(self.actor),
+                              actor=self.actor)
+        al = res.get("alignment") or {}
+        align = {k: al.get(k) for k in (
+            "method", "quality", "ink_overlap", "min_ink_overlap", "inliers",
+            "inlier_ratio", "reproj_rmse_px", "rotation_deg", "scale")
+            if al.get(k) is not None}
+        if not res.get("ok"):
+            return {"ok": False, "refused": True, "reason": res.get("reason"),
+                    "alignment": align, "rev_a": a.name, "rev_b": b.name,
+                    "_revdiff": res}
+        outs = res["outputs"]
+        for key in ("overlay_pdf", "overlay_png"):
+            f = Path(outs[key])
+            chatstore.record_file(filename=f.name, path=str(f),
+                                  username=self.actor, chat_id=self.chat_id,
+                                  kind=f.suffix.lstrip("."),
+                                  size_kb=round(f.stat().st_size / 1024, 1))
+        self.last_changelist = outs["json"]
+        return {
+            "ok": True, "drawing_no": res["rev_a"].get("drawing_no"),
+            "revisions": [res["rev_a"].get("revision"),
+                          res["rev_b"].get("revision")],
+            "rev_a": a.name, "rev_b": b.name, "alignment": align,
+            "changes": [{"id": c["id"], "type": c["type"],
+                         "summary": c["summary"]} for c in res["changes"]],
+            "tag_diff": {k: v for k, v in res["tag_diff"].items()
+                         if k != "text_layer_check"},
+            "warnings": res.get("warnings", []),
+            "changelist": Path(outs["json"]).name,
+            "overlay_pdf": Path(outs["overlay_pdf"]).name,
+            "elapsed_s": res.get("elapsed_s"),
+            "_revdiff": res,
+        }
+
+    def _tool_draft_moc(self, args: dict) -> dict:
+        """core/moc_draft.py on a change list from compare_drawing_revisions.
+        The category hook asks the router's drafting model; the clause hook
+        searches the corpus. The originator is the signed-in user."""
+        from core import moc_draft, revdiff
+        name = str(args.get("changelist") or "").strip()
+        try:
+            path = (drawings.resolve_changelist(name, username=self.actor)
+                    if name and name.lower() != "latest"
+                    else self.last_changelist)
+        except FileNotFoundError as exc:
+            return {"error": str(exc)}
+        if not path:
+            return {"error": "No drawing comparison yet: call "
+                             "compare_drawing_revisions first."}
+        cl = revdiff.load_changelist(path)
+        if not cl.get("ok"):
+            return {"ok": False, "refused": True, "reason": cl.get("reason")}
+        classify, search, model = moc_draft.routed_hooks(actor=self.actor)
+        rec = moc_draft.make_moc_draft(
+            cl, originator=self.display_name or None,
+            question=self.last_question or "", classify_llm=classify,
+            clause_search=search, model=model)
+        refs = sorted({c for c in rec["provenance"]["sources"]
+                       if not c.startswith(tuple(
+                           (cl["rev_a"]["file"], cl["rev_b"]["file"])))})
+        return {"ok": rec["ok"], "path": rec["path"],
+                "filename": rec["filename"], "size_kb": rec["size_kb"],
+                "category": rec["moc"]["category"],
+                "references": rec["moc"]["references_method"],
+                "cited_clauses": refs, "changes": rec["moc"]["changes"]}
 
     def _tool_chart(self, args: dict) -> dict:
         title = str(args.get("title") or config.APP_NAME)
