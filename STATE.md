@@ -489,16 +489,6 @@ exceptions:
 - `llm.benchmark` was superseded by the timing in answer captions and the
   VRAM table.
 
----|---|
-| Embeddings (`nomic-embed-text`) | ✅ 768-d. The first call took 56 s, measured while a 4.7 GB download was saturating the machine. Re-measure. |
-| Dense + BM25 + tag retrieval | ✅ (eval above) |
-| `qwen2.5:7b-instruct` chat + native tool calling (`llm.supports_native_tools`) | ⏳ **not run.** Model not downloaded yet. |
-| Agent end-to-end over the 15 golden questions (answer text + citecheck) | ⏳ not run. No eval runner exists, so one needs writing. |
-| Approval gate + generate docx/xlsx/pptx via agent | ⏳ not run (the generators themselves pass) |
-| Global-mode answer | ⏳ not run |
-| Vision on P&ID / scanned log | ⏳ **not run.** Per your instruction, not moondream. Test with a configured fallback (`qwen2.5vl:7b`, `llava:7b` or `minicpm-v`). Also note vision is unreachable from the UI (`build_index(allow_vision=False)`). |
-| Cold-start latency, tokens/s, VRAM (`llm.benchmark`) | ⏳ not run |
-| Source viewer crash, reproduced in the UI | ⏳ Needs a cited answer. Confirmed statically: `preview.render`/`describe` don't exist. |
 
 ---
 

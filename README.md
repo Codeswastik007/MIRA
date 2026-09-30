@@ -56,6 +56,7 @@ Ollama (local)  ◄── qwen2.5:7b-instruct (chat) · nomic-embed-text (embedd
 pip install -r requirements.txt
 
 # 2. Make sure Ollama is running with the models pulled
+#    (set the Ollama settings in "Ollama settings" below first)
 ollama pull qwen2.5:7b-instruct
 ollama pull nomic-embed-text
 ollama serve
@@ -80,6 +81,49 @@ python launch.py
 ```
 
 Open http://127.0.0.1:8501. First login: username `admin`, password whatever you set above. (Already have a `data/accounts.db` from an earlier run? Its admin keeps its old password; run `scripts/demo_reset.py` to re-seed.)
+
+### Ollama settings (do this once per machine)
+
+Turn on flash attention and an 8-bit KV cache. Every model then takes 0.2–0.4 GB less memory, which matters on a 6 GB laptop GPU.
+
+**Windows.** Set them as user environment variables:
+
+```powershell
+setx OLLAMA_FLASH_ATTENTION 1
+setx OLLAMA_KV_CACHE_TYPE q8_0
+```
+
+Then **restart Ollama**: quit it from the system tray (right-click → Quit Ollama), then start it again from the Start menu. Setting the variables does not restart Ollama, and a running Ollama ignores them.
+
+**macOS (app):** `launchctl setenv OLLAMA_FLASH_ATTENTION 1` and `launchctl setenv OLLAMA_KV_CACHE_TYPE q8_0`, then quit and reopen Ollama.
+
+**Linux (systemd):** `sudo systemctl edit ollama`, then add these three lines:
+
+```
+[Service]
+Environment="OLLAMA_FLASH_ATTENTION=1"
+Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
+```
+
+Then run `sudo systemctl restart ollama`.
+
+**Verify.** Each time Ollama starts, it logs a `server config` line. The latest one must contain `OLLAMA_FLASH_ATTENTION:true` and `OLLAMA_KV_CACHE_TYPE:q8_0`.
+
+| OS | Where the log is |
+|---|---|
+| Windows | `%LOCALAPPDATA%\Ollama\server.log` |
+| macOS | `~/.ollama/logs/server.log` |
+| Linux | `journalctl -u ollama` |
+
+On Windows, this prints the latest line:
+
+```powershell
+Select-String -Path "$env:LOCALAPPDATA\Ollama\server.log" -Pattern "server config" | Select-Object -Last 1
+```
+
+If it still shows `OLLAMA_FLASH_ATTENTION:false` or an empty `OLLAMA_KV_CACHE_TYPE:`, Ollama wasn't really restarted. Check Task Manager for leftover `ollama*.exe` processes, end them, and start Ollama again.
+
+**Laptops with a small NVIDIA GPU:** set your browser to the integrated GPU (Windows Settings → Display → Graphics). A browser on the NVIDIA GPU can hold about 1 GB of VRAM.
 
 ## Project structure
 
