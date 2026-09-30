@@ -43,7 +43,7 @@ def _reset(data, *args, pw=ADMIN_PW, tesseract=True):
         env["SIH_TESSERACT_CMD"] = str(TESSERACT)
     return subprocess.run([sys.executable, str(ROOT / "scripts" /
                                                "demo_reset.py"), "--yes",
-                           "--no-embed", *args], cwd=ROOT, env=env,
+                           "--no-embed", "--no-vision", *args], cwd=ROOT, env=env,
                           capture_output=True, text=True, timeout=600)
 
 

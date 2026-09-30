@@ -54,9 +54,9 @@ from core import netguard                                        # noqa: E402
 netguard.install()
 
 from core import (accounts, answercache, audit, chatstore, citecheck,  # noqa: E402
-                  conflicts, globalfetch, kb, llm, outputs, plantwatch,
+                  conflicts, globalfetch, kb, llm, plantwatch,
                   preview, sandbox)
-from core import claims                                           # noqa: E402
+from core import claims, rbac                                     # noqa: E402
 from core import hardware, registry, router, scorecard            # noqa: E402
 from core import status as badges                                # noqa: E402
 from ui import theme                                             # noqa: E402
@@ -203,8 +203,10 @@ def _status() -> dict:
         chain = audit.verify()
     except Exception:                                            # noqa: BLE001
         chain = {"ok": False, "records": 0, "message": "unavailable"}
+    # Cached-answer counts: your own, or everyone's for an administrator.
+    mine = None if rbac.can(USER, "outputs.view_all") else USER["username"]
     return {"llm": health, "kb": kbi, "chain": chain,
-            "net": netguard.status(), "cache": answercache.stats()}
+            "net": netguard.status(), "cache": answercache.stats(mine)}
 
 
 S = _status()
@@ -235,8 +237,10 @@ def _ensure_active_chat() -> dict:
 def _get_or_restore_agent(chat_id: str) -> agent_mod.Agent:
     ag = SS.agents.get(chat_id)
     if ag is not None:
+        ag.set_role(USER["role"])        # a role change applies at once
         return ag
-    ag = agent_mod.Agent(actor=USER["username"])
+    ag = agent_mod.Agent(actor=USER["username"], role=USER["role"],
+                         chat_id=chat_id)
     for m in chatstore.list_messages(chat_id):
         if m["role"] in ("user", "assistant"):
             ag.messages.append({"role": m["role"], "content": m["content"]})
@@ -316,7 +320,7 @@ with st.sidebar:
             SS.page = key
             st.rerun()
 
-    if USER["role"] == "admin":
+    if rbac.can(USER, "users.manage"):
         theme.nav_section("Administration")
         if st.button("Admin Panel", key="nav_admin", use_container_width=True,
                     type="primary" if SS.page == "admin" else "secondary"):
@@ -332,6 +336,7 @@ with st.sidebar:
         SS.user = None
         SS.active_chat = None
         SS.agents = {}
+        SS.outputs_view = None           # another user's data, admin-only
         st.rerun()
 
 
@@ -385,7 +390,8 @@ def _verify_and_store_private(chat_id: str, question: str,
         audit.log("answer.citations_verified",
                  {"chat_id": chat_id, "ok": report["ok"],
                   "counts": report["counts"]}, actor=USER["username"])
-        answercache.put(question, text, citations=list(ag.last_citations),
+        answercache.put(question, text, username=USER["username"],
+                        chat_id=chat_id, citations=list(ag.last_citations),
                         verification=report,
                         model=answer_event.get("model", ""),
                         elapsed_s=answer_event.get("elapsed_s", 0.0))
@@ -558,10 +564,14 @@ def page_chat() -> None:
                     st.json(extra)
             else:
                 st.json(args)
+            if not rbac.can(USER, "tool.approve"):
+                st.caption(f"Your role ({USER['role']}) cannot approve this "
+                           f"step; an approval attempt is refused and "
+                           f"audited.")
             a, b = st.columns(2)
             if a.button("Approve and run", type="primary",
                        use_container_width=True):
-                events = ag.approve(actor=USER["username"])
+                events = ag.approve(actor=USER["username"], role=USER["role"])
                 _verify_and_store_private(chat["id"], ag.last_question, ag,
                                           events)
                 st.rerun()
@@ -594,7 +604,9 @@ def page_chat() -> None:
                 SS.trace = []
 
                 if mode == "private":
-                    cached = answercache.get(question)
+                    # Only this user's own earlier answers are reused.
+                    cached = answercache.get(question,
+                                             username=USER["username"])
                     if cached:
                         audit.log("answer.cache_hit",
                                   {"chat_id": chat["id"], "question": question,
@@ -640,7 +652,8 @@ def page_chat() -> None:
             with st.expander("How this answer was reached", expanded=False):
                 theme.trace(steps)
 
-        made = outputs.list_generated()
+        # Only files this user produced in this chat.
+        made = chatstore.list_files(USER["username"], chat["id"])
         if made:
             st.markdown("###### Files produced")
             for f in made[:6]:
@@ -790,34 +803,53 @@ def page_corpus() -> None:
             theme.tile(str(S["kb"].get("distinct_documents", 0)), "Documents",
                       state="info"),
             theme.tile(str(S["kb"].get("chunks", 0)), "Passages", state="info"),
-            theme.tile(str(S["cache"]["entries"]), "Cached answers",
-                      "cleared on rebuild", state="idle"),
+            theme.tile(str(S["cache"]["entries"]),
+                       "Cached answers" if rbac.can(USER, "outputs.view_all")
+                       else "Your cached answers",
+                       "cleared on rebuild", state="idle"),
         ])
     with c2:
-        up = st.file_uploader("Add documents", accept_multiple_files=True,
-                             label_visibility="collapsed")
-        if up:
-            # Streamlit re-delivers the same files on every rerun; only save
-            # (and audit) each upload once.
-            done = SS.setdefault("uploaded_ids", set())
-            new = [f for f in up if f.file_id not in done]
-            for f in new:
-                kb.save_upload(f.name, f.getvalue(),
-                               username=USER["username"])
-                done.add(f.file_id)
-            st.success(f"Saved {len(up)} file(s). Rebuild to index them.")
-        b1, b2 = st.columns(2)
-        if b1.button("Rebuild index", type="primary", use_container_width=True):
-            bar = st.progress(0.0, text="Starting")
-            rep = kb.build_index(progress=lambda m, p:
-                                bar.progress(min(max(p, 0.0), 1.0), text=m))
-            bar.progress(1.0, text="Done")
-            answercache.clear()
-            SS.watch = None
-            st.success(f"Indexed {rep['chunks']} passages from "
-                     f"{rep['documents']} documents in {rep['elapsed_s']}s.")
-        if b2.button("Clear answer cache", use_container_width=True):
-            st.info(f"Cleared {answercache.clear()} cached answers.")
+        # kb.save_upload / kb.rebuild / answercache.clear_all check the role
+        # themselves; showing the controls only to administrators is a
+        # convenience, not the control.
+        if not rbac.can(USER, "corpus.rebuild"):
+            st.caption("Adding documents and rebuilding the index are "
+                       "administrator actions.")
+        else:
+            up = st.file_uploader("Add documents", accept_multiple_files=True,
+                                 label_visibility="collapsed")
+            if up:
+                # Streamlit re-delivers the same files on every rerun; only
+                # save (and audit) each upload once.
+                done = SS.setdefault("uploaded_ids", set())
+                try:
+                    for f in [f for f in up if f.file_id not in done]:
+                        kb.save_upload(f.name, f.getvalue(), user=USER)
+                        done.add(f.file_id)
+                    st.success(f"Saved {len(up)} file(s). Rebuild to index "
+                               f"them.")
+                except rbac.PermissionDenied as exc:
+                    st.error(str(exc))
+            b1, b2 = st.columns(2)
+            if b1.button("Rebuild index", type="primary",
+                         use_container_width=True):
+                bar = st.progress(0.0, text="Starting")
+                try:
+                    rep = kb.rebuild(USER, progress=lambda m, p: bar.progress(
+                        min(max(p, 0.0), 1.0), text=m))
+                    bar.progress(1.0, text="Done")
+                    SS.watch = None
+                    st.success(f"Indexed {rep['chunks']} passages from "
+                               f"{rep['documents']} documents in "
+                               f"{rep['elapsed_s']}s.")
+                except rbac.PermissionDenied as exc:
+                    st.error(str(exc))
+            if b2.button("Clear answer cache", use_container_width=True):
+                try:
+                    st.info(f"Cleared {answercache.clear_all(USER)} cached "
+                            f"answers.")
+                except rbac.PermissionDenied as exc:
+                    st.error(str(exc))
 
     # Shown after every rebuild AND on every visit until fixed: a document
     # that failed to index is invisible to the assistant, which is exactly
@@ -915,6 +947,18 @@ def page_security() -> None:
         st.markdown("**Known limits**  \n"
                     + "  \n".join(f"- {t}" for t in claims.LIMITS))
 
+    st.markdown("---")
+    st.markdown("###### Roles and permissions")
+    st.caption("Enforced where each action runs (the agent's tools and the "
+               "functions behind each button), not by hiding buttons. Every "
+               "refusal is recorded in the audit chain as rbac.denied. "
+               f"You are signed in as {USER['role']}.")
+    st.dataframe(rbac.table(), use_container_width=True, hide_index=True)
+    with st.expander("How each permission is tested"):
+        for p in rbac.PERMISSIONS:
+            st.markdown(f"**{p['action']}**  \n"
+                        + "  \n".join(f"`{e}`" for e in p["evidence"]))
+
 
     st.markdown("---")
     st.markdown("###### Audit chain")
@@ -930,8 +974,12 @@ def page_security() -> None:
     if a.button("Verify the chain", type="primary", use_container_width=True):
         v = audit.verify()
         (st.success if v["ok"] else st.error)(v["message"])
-    if b.button("Export report", use_container_width=True):
-        st.code(audit.export_report(), language="text")
+    if rbac.can(USER, "audit.export") and \
+            b.button("Export report", use_container_width=True):
+        try:
+            st.code(audit.export_report_for(USER), language="text")
+        except rbac.PermissionDenied as exc:
+            st.error(str(exc))
     if c.button("Run sandbox self-test", use_container_width=True):
         with st.spinner("Running legitimate and hostile code\u2026"):
             r = sandbox.self_test()
@@ -1106,7 +1154,9 @@ def page_models() -> None:
 # PAGE: Admin
 # ---------------------------------------------------------------------------
 def page_admin() -> None:
-    if USER["role"] != "admin":
+    # Checked when the page runs (and audited), not only by hiding the nav
+    # button: navigating here without the role shows nothing but the error.
+    if not rbac.check(USER, "users.manage", detail={"page": "admin"}):
         st.error("Administrator role required.")
         return
 
@@ -1138,8 +1188,9 @@ def page_admin() -> None:
         globalfetch.set_enabled(want, user=USER)
         st.rerun()
 
-    tab_pending, tab_users, tab_audit = st.tabs(
-        ["Pending Requests", "User Management", "Activity / Audit Logs"])
+    tab_pending, tab_users, tab_outputs, tab_audit = st.tabs(
+        ["Pending Requests", "User Management", "User Outputs",
+         "Activity / Audit Logs"])
 
     with tab_pending:
         pending = accounts.list_users("pending")
@@ -1197,6 +1248,38 @@ def page_admin() -> None:
                 audit.log("user.removed", {"username": target},
                          actor=USER["username"])
                 st.rerun()
+
+    with tab_outputs:
+        st.caption("Each user's cached answers and generated files are "
+                   "private to them. Viewing someone else's is recorded in "
+                   "the audit chain.")
+        owners = [u["username"] for u in accounts.list_users()]
+        owner = st.selectbox("User", owners, key="outputs_owner")
+        if owner and st.button("Show this user's answers and files",
+                               key="outputs_show"):
+            try:
+                SS.outputs_view = chatstore.view_user_outputs(USER, owner)
+            except rbac.PermissionDenied as exc:
+                st.error(str(exc))
+        view = SS.get("outputs_view")
+        if view:
+            st.markdown(f"###### {view['owner']}: {len(view['answers'])} "
+                        f"cached answer(s), {len(view['files'])} file(s)")
+            st.dataframe([{"Asked": time.strftime(
+                               "%Y-%m-%d %H:%M", time.localtime(a.get("ts", 0))),
+                           "Chat": a.get("chat_id", ""),
+                           "Question": a.get("question", ""),
+                           "Model": a.get("model", "")}
+                          for a in view["answers"]],
+                         use_container_width=True, hide_index=True)
+            for f in view["files"]:
+                p = Path(f["path"])
+                if p.exists():
+                    st.download_button(
+                        f"{f['filename']} \u00b7 {f['size_kb']} KB "
+                        f"\u00b7 chat {f['chat_id'][:8]}",
+                        data=p.read_bytes(), file_name=f["filename"],
+                        key=f"adm_dl_{f['filename']}")
 
     with tab_audit:
         records = audit.read_all(limit=200)

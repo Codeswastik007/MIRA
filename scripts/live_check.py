@@ -75,7 +75,8 @@ def check_questions(n: int) -> list[dict]:
     out = []
     for i in GOLDEN_PICK[:n]:
         q = gold[i]
-        ag = agent_mod.Agent(actor="live-check", force_model=FORCE)
+        ag = agent_mod.Agent(actor="live-check", role="operator",
+                             force_model=FORCE)
         t0 = time.time()
         events = _drive(ag, q["q"], approve=False)
         wall = round(time.time() - t0, 1)
@@ -106,7 +107,8 @@ def check_calculation() -> dict:
     import agent as agent_mod
     mean = round(sum(VIB) / len(VIB), 2)
     slope = round(float(np.polyfit(range(len(VIB)), VIB, 1)[0]), 2)
-    ag = agent_mod.Agent(actor="live-check", force_model=FORCE)
+    ag = agent_mod.Agent(actor="live-check", role="operator",
+                         force_model=FORCE)
     q = ("Calculate the mean and the least-squares trend slope per month of "
          "these P-2104B overall vibration readings in mm/s: "
          + ", ".join(map(str, VIB)) + ". Use the Python calculation tool.")
@@ -137,7 +139,8 @@ def check_calculation() -> dict:
 
 def check_deliverables() -> dict:
     import agent as agent_mod
-    ag = agent_mod.Agent(actor="live-check", force_model=FORCE)
+    ag = agent_mod.Agent(actor="live-check", role="operator",
+                         force_model=FORCE)
     q = ("Create a Word report (docx) summarising the P-2104B vibration "
          "readings for 2026 against the 7.1 mm/s alert limit, citing the "
          "vibration log, and also an Excel workbook with the monthly "
@@ -223,14 +226,20 @@ def main(argv=None) -> int:
     data = _setup()
     from core import netguard
     netguard.install()
+    import config
     from core import extract, hardware, kb, llm, router
     print(f"Hardware: {hardware.detect().detail}")
     print(f"OCR: {'yes' if extract.tesseract_available() else 'NO'}")
     t0 = time.time()
-    rep = kb.build_index(embed=True)
+    # Built the way a rebuild from the UI builds it (kb.rebuild): OCR plus
+    # the vision pipeline for scanned pages, images and drawings.
+    rep = kb.build_index(embed=True,
+                         allow_vision=bool(config.INDEX_WITH_VISION))
+    vis = [d["filename"] for d in rep["per_document"]
+           if "vision" in d["extraction_paths"]]
     print(f"Index: {rep['documents']} files, {rep['chunks']} chunks, "
           f"embedded={rep['embedded']}, failed={len(rep['failed'])}, "
-          f"{time.time() - t0:.0f}s")
+          f"vision-read={vis}, {time.time() - t0:.0f}s")
 
     d = router.route("doc_qa", need_tools=True, actor="live-check",
                      force=FORCE)

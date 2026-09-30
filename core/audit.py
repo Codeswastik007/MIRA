@@ -297,3 +297,12 @@ def export_report() -> str:
         "follows, which the verification above detects.",
     ]
     return "\n".join(lines)
+
+
+def export_report_for(user: dict) -> str:
+    """export_report() for the signed-in user: administrators only (checked
+    here, refusal audited), and the export itself is recorded."""
+    from core import rbac
+    rbac.require(user, "audit.export", detail={"action": "audit.export"})
+    log("audit.exported", {}, actor=user.get("username", "?"))
+    return export_report()

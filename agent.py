@@ -36,7 +36,7 @@ import textwrap
 from typing import Any
 
 import config
-from core import audit, kb, llm, outputs, sandbox
+from core import audit, chatstore, kb, llm, outputs, rbac, sandbox
 
 # ---------------------------------------------------------------------------
 # Tool schemas (the JSON-schema shape Ollama's /api/chat tools field expects)
@@ -267,7 +267,19 @@ _SCHEMA_CHART = {
 # ---------------------------------------------------------------------------
 # System prompt
 # ---------------------------------------------------------------------------
-def _system_prompt() -> str:
+def _system_prompt(role: str = "operator") -> str:
+    restricted = [what for p, what in (
+        ("tool.run_code", "run calculations"),
+        ("tool.generate_files", "create files (Word, PDF, PowerPoint, "
+                                "Excel, charts)")) if not rbac.can(role, p)]
+    limits = ""
+    if restricted:
+        limits = ("\n\nThe person you are helping has the " + role + " role, "
+                  "which is not permitted to: " + "; ".join(restricted) + ". "
+                  "Those tools are not available to you. If they ask for a "
+                  "calculation or a file, say that an operator or "
+                  "administrator can produce it, and do not work out new "
+                  "numbers yourself - quote only values from the sources.")
     return textwrap.dedent(f"""
         You are the {config.APP_NAME}, an on-premise assistant for
         {config.ORG}. You run entirely on this machine - nothing you say or
@@ -302,7 +314,7 @@ def _system_prompt() -> str:
         Tools that run code or write a file pause for a human's approval
         before they execute. That is expected behaviour, not a failure -
         wait for the tool result before continuing.
-    """).strip()
+    """).strip() + limits
 
 
 def _clean_k(k) -> int | None:
@@ -391,9 +403,15 @@ class Agent:
     the approval gate both break."""
 
     def __init__(self, *, force_model: str | None = None,
-                 actor: str = "agent") -> None:
+                 actor: str = "agent", role: str = "employee",
+                 chat_id: str = "") -> None:
+        # The role decides which tools this conversation may use
+        # (core/rbac.py). It defaults to the least privileged one; the app
+        # passes the signed-in user's role, scripts pass theirs explicitly.
+        self.role = role
+        self.chat_id = chat_id
         self.messages: list[dict] = [
-            {"role": "system", "content": _system_prompt()}
+            {"role": "system", "content": _system_prompt(role)}
         ]
         self.last_citations: list[str] = []
         self.last_question: str = ""
@@ -451,7 +469,40 @@ class Agent:
         }
 
     def tool_schemas(self) -> list[dict]:
-        return [t["schema"] for t in self.tools.values()]
+        """The tools offered to the model: only those this role may use.
+        Not offering a tool is a convenience; the refusal is _denied()."""
+        return [t["schema"] for name, t in self.tools.items()
+                if self._permitted(name)]
+
+    def set_role(self, role: str) -> None:
+        """The signed-in user's role changed (e.g. an admin demoted them):
+        takes effect on the next step."""
+        if role != self.role:
+            self.role = role
+            if self.messages and self.messages[0].get("role") == "system":
+                self.messages[0] = {"role": "system",
+                                    "content": _system_prompt(role)}
+
+    def _permitted(self, name: str, role: str | None = None) -> bool:
+        perm = rbac.TOOL_PERMISSIONS.get(name)
+        return perm is None or rbac.can(role or self.role, perm)
+
+    def _denied(self, name: str, arguments: dict, *, stage: str,
+                actor: str | None = None, role: str | None = None
+                ) -> dict | None:
+        """None if `role` may use this tool; otherwise audit the refusal and
+        return the error the model is shown."""
+        role = role or self.role
+        perm = rbac.TOOL_PERMISSIONS.get(name)
+        if perm is None or rbac.check(role, perm, actor=actor or self.actor,
+                                      detail={"tool": name, "stage": stage,
+                                              "chat_id": self.chat_id}):
+            return None
+        return {"error": f"Not permitted: the {role} role may not "
+                         f"{rbac.label(perm).lower()}. Do not call {name} "
+                         f"again. Answer in text, and say that an operator "
+                         f"or administrator can produce this.",
+                "denied": True}
 
     # -- conversation entry points -------------------------------------
     def ask(self, question: str) -> list[dict]:
@@ -500,13 +551,31 @@ class Agent:
     def _route(self) -> dict | None:
         return self.decision.brief() if self.decision else None
 
-    def approve(self, actor: str) -> list[dict]:
+    def approve(self, actor: str, role: str | None = None) -> list[dict]:
         """`actor` (the signed-in username) clicked Approve on the pending
-        tool call. Recorded by name: an approval is a person's decision."""
+        tool call. Recorded by name: an approval is a person's decision.
+        The approver's role (default: this conversation's) must allow both
+        approving and the tool itself, or nothing runs."""
         if not self.pending:
             return []
         name, tool, arguments = (self.pending["name"], self.pending["tool"],
                                  self.pending["arguments"])
+        role = role or self.role
+        if not rbac.check(role, "tool.approve", actor=actor,
+                          detail={"tool": name, "chat_id": self.chat_id}):
+            refusal = {"error": f"Not permitted: the {role} role may not "
+                                f"approve {name}.", "denied": True}
+        else:
+            refusal = self._denied(name, arguments, stage="approve",
+                                   actor=actor, role=role)
+        if refusal:
+            self.pending = None
+            self.messages.append({"role": "tool",
+                                  "content": json.dumps(refusal)})
+            events = [{"type": "tool_error", "name": name,
+                       "result": refusal}]
+            events.extend(self._advance())
+            return events
         self.pending = None
         audit.log("agent.tool_approved",
                   {"tool": name, "arguments": arguments}, actor=actor)
@@ -535,7 +604,8 @@ class Agent:
         return events
 
     def reset(self) -> None:
-        self.__init__(force_model=self.force_model, actor=self.actor)
+        self.__init__(force_model=self.force_model, actor=self.actor,
+                      role=self.role, chat_id=self.chat_id)
 
     # -- the loop --------------------------------------------------------
     def _advance(self) -> list[dict]:
@@ -608,6 +678,14 @@ class Agent:
                               "result": result})
                 continue
 
+            refusal = self._denied(name, arguments, stage="request")
+            if refusal:
+                self.messages.append(
+                    {"role": "tool", "content": json.dumps(refusal)})
+                events.append({"type": "tool_error", "name": name,
+                               "result": refusal})
+                continue
+
             if tool["requires_approval"] and config.REQUIRE_APPROVAL:
                 self.pending = {"name": name, "tool": tool,
                                 "arguments": arguments}
@@ -654,7 +732,8 @@ class Agent:
         if self._deliverables_nudged:
             return None
         made = {f.rsplit(".", 1)[-1] for f in self.made_files}
-        missing = [f for f in self._requested_formats() if f not in made]
+        missing = [f for f in self._requested_formats() if f not in made
+                   and self._permitted(self._FORMAT_WORDS[f][1])]
         if not missing:
             return None
         self._deliverables_nudged = True
@@ -710,16 +789,25 @@ class Agent:
     def _invoke(self, name: str, tool: dict, arguments: dict) -> dict:
         """Actually call a tool function, capture citations, append the tool
         result to history, and audit-log it. Never raises - a tool that
-        blows up becomes an {"error": ...} the model can react to."""
-        try:
-            result = tool["fn"](arguments or {})
-        except Exception as exc:  # noqa: BLE001
-            result = {"error": f"{type(exc).__name__}: {exc}"}
+        blows up becomes an {"error": ...} the model can react to.
+        The role is checked once more here, whatever path led to the call."""
+        result = self._denied(name, arguments, stage="run")
+        if result is None:
+            try:
+                result = tool["fn"](arguments or {})
+            except Exception as exc:  # noqa: BLE001
+                result = {"error": f"{type(exc).__name__}: {exc}"}
 
         self.tools_called.add(name)
         if isinstance(result, dict) and result.get("ok") and \
                 result.get("filename"):
             self.made_files.append(result["filename"])
+            # The file belongs to this user and chat; nobody else is shown it.
+            chatstore.record_file(
+                filename=result["filename"], path=str(result.get("path", "")),
+                username=self.actor, chat_id=self.chat_id,
+                kind=result["filename"].rsplit(".", 1)[-1],
+                size_kb=result.get("size_kb") or 0)
         citations = (result.pop("_citations", None)
                     if isinstance(result, dict) else None)
         if citations:

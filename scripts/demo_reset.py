@@ -45,6 +45,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not ask for confirmation")
     ap.add_argument("--no-embed", action="store_true",
                     help="keyword-only index (no Ollama needed)")
+    ap.add_argument("--no-vision", action="store_true",
+                    help="OCR only: skip the vision reading of scanned "
+                         "pages, images and drawings (the UI rebuild uses "
+                         "it when config.INDEX_WITH_VISION is on)")
     args = ap.parse_args(argv)
 
     from core import netguard
@@ -94,7 +98,12 @@ def main(argv: list[str] | None = None) -> int:
     print("Rebuilding index from data/documents ...")
     paths = sorted(p for p in Path(config.DOCUMENTS).iterdir()
                    if p.suffix.lower() in extract.SUPPORTED)
-    rep = kb.build_index(paths, embed=not args.no_embed)
+    # Same reading as a rebuild from the UI (kb.rebuild): OCR plus the
+    # vision pipeline for scans and drawings, unless switched off.
+    vision_on = bool(config.INDEX_WITH_VISION) and not args.no_vision
+    print(f"Vision reading of scans/drawings: {'on' if vision_on else 'off'}")
+    rep = kb.build_index(paths, embed=not args.no_embed,
+                         allow_vision=vision_on)
     for f in rep["failed"]:
         print(f"  FAILED TO INDEX: {f['filename']} - {f['reason']}",
               file=sys.stderr)

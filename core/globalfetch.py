@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 
 import config
-from core import audit, llm, settings
+from core import audit, llm, rbac, settings
 
 FETCHER = Path(__file__).resolve().parent.parent / "services" / "fetcher.py"
 HARD_TIMEOUT_S = 15
@@ -57,12 +57,12 @@ def enabled() -> bool:
 
 
 def allowed_for(user: dict | None) -> bool:
-    return enabled() and (user or {}).get("role") == "admin"
+    return enabled() and rbac.can(user or {}, "global.use")
 
 
 def set_enabled(on: bool, *, user: dict) -> None:
     """Turn Global mode on or off. Administrators only."""
-    if (user or {}).get("role") != "admin":
+    if not rbac.can(user or {}, "global.toggle"):
         audit.log("global.toggle_refused", {"requested": bool(on)},
                   actor=(user or {}).get("username", "anonymous"))
         raise PermissionError("Only an administrator can change Global mode.")
@@ -77,7 +77,7 @@ def _require(user: dict | None, action: str, detail: dict) -> str:
     reason = ("Global mode is off. An administrator must turn it on."
               if not enabled() else
               "Global mode is restricted to administrators."
-              if (user or {}).get("role") != "admin" else "")
+              if not rbac.can(user or {}, "global.use") else "")
     if reason:
         audit.log("global.refused", {"action": action, "reason": reason,
                                      **detail}, actor=name)

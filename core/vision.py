@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -71,6 +72,50 @@ def _b64(img) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+# granite3.2-vision:2b sometimes answers a tile as if it had no image
+# ("To proceed with your request, I need an image to analyze..."). That is
+# not a reading of the page and must never be indexed or extracted from.
+_REFUSAL = re.compile(
+    r"(need (an|the|to see the|to see an) image|upload (the|an) image|"
+    r"need to see it|provide (a|the) link|(can(no|')t|unable to) (see|view|"
+    r"access) (the|an|this) image|no image (was|has been) (provided|"
+    r"attached|uploaded)|as an ai\b|is depicted below)", re.I)
+
+
+def is_refusal(text: str) -> bool:
+    return bool(_REFUSAL.search(text or ""))
+
+
+_WORD = re.compile(r"[a-z0-9][a-z0-9\-./]*[a-z0-9]|[a-z0-9]", re.I)
+
+
+def _words(text: str) -> list[str]:
+    return [w.lower() for w in _WORD.findall(text or "") if len(w) >= 2]
+
+
+def novel_lines(vision_text: str, ocr_text: str,
+                max_known: float = 0.6) -> str:
+    """The lines of a vision transcription that add something the OCR text
+    of the same page does not already have. A line is dropped when it is a
+    refusal, repeats an earlier line, has fewer than 2 words, or when more
+    than `max_known` of its words already appear in the OCR text (a copy -
+    often a misread copy - of a line OCR read). With no OCR text, every
+    non-refusal, non-repeated line is kept."""
+    known = set(_words(ocr_text))
+    seen: set[str] = set()
+    keep = []
+    for line in (vision_text or "").splitlines():
+        words = _words(line)
+        key = " ".join(words)
+        if len(words) < 2 or key in seen or is_refusal(line):
+            continue
+        seen.add(key)
+        if known and sum(w in known for w in words) / len(words) > max_known:
+            continue
+        keep.append(line.strip())
+    return "\n".join(keep)
+
+
 def transcribe(img, *, model: str | None = None, actor: str = "vision"
                ) -> dict:
     """Tiled transcription by the routed (or given) vision model."""
@@ -91,7 +136,7 @@ def transcribe(img, *, model: str | None = None, actor: str = "vision"
                      extra_options={"repeat_penalty": 1.2})
         text = (r.get("content") or "").replace("<doc>", "") \
             .replace("</doc>", "").strip()
-        if text and text.lower() != "unanswerable":
+        if text and text.lower() != "unanswerable" and not is_refusal(text):
             parts.append(text)
     return {"ok": bool(parts), "text": "\n".join(parts), "model": model,
             "route": route, "error": None if parts else

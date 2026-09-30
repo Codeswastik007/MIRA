@@ -460,7 +460,13 @@ def looks_like_tool_call(text: str) -> bool:
     t = (text or "").strip()
     if not t:
         return False
-    if "<tool_call>" in t or '"arguments"' in t and '"name"' in t:
+    if "<tool_call>" in t:
+        return True
+    # Any key models use for a call's arguments. llama3.2:3b wrote a
+    # generate_document call with "parameters", cut off mid-string (invalid
+    # JSON, so unparseable) - it must still never be shown as an answer.
+    if '"name"' in t and any(k in t for k in ('"arguments"', '"parameters"',
+                                              '"args"')):
         return True
     calls = _parse_text_tool_call(t)
     return bool(calls) and len(t) < 600

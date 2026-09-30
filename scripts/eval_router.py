@@ -182,7 +182,8 @@ def _decision(task: dict, forced: str | None, need_tools: bool):
 
 def run_doc_qa(task: dict, forced: str | None) -> dict:
     import agent as agent_mod
-    ag = agent_mod.Agent(force_model=forced, actor="eval")
+    ag = agent_mod.Agent(force_model=forced, actor="eval",
+                         role="operator")
     events = ag.ask(task["q"])
     guard = 0
     while ag.pending and guard < 4:              # the suite has no side effects

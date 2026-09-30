@@ -44,7 +44,7 @@ def test_failed_login_is_audited_without_password(seeded, user, pw, reason):
 # --- approvals carry the real username -----------------------------------------
 def _agent_with_pending(monkeypatch):
     import agent as agent_mod
-    ag = agent_mod.Agent()
+    ag = agent_mod.Agent(role="operator")
     monkeypatch.setattr(ag, "_advance", lambda: [])       # no LLM needed
     ag.pending = {"name": "run_python_calculation",
                   "tool": {"fn": lambda args: {"ok": True, "result": 2},
@@ -75,7 +75,7 @@ def test_upload_is_saved_inside_uploads_and_audited(tmp_path, monkeypatch,
     from core import kb
     monkeypatch.setattr(config, "UPLOADS", tmp_path / "uploads")
     dest = kb.save_upload(r"..\..\evil/../MOC-99_note.txt", b"hello",
-                          username="carol")
+                          user={"username": "carol", "role": "admin"})
     assert dest == tmp_path / "uploads" / "MOC-99_note.txt"
     assert dest.read_bytes() == b"hello"
     [e] = _events(audit_file, "corpus.upload")
@@ -104,7 +104,7 @@ def test_app_audits_question_cache_hit_and_source_view(app, audit_file,
     monkeypatch.setattr(answercache, "_embed", lambda _q: None)
     q = "What is the changeover procedure for P-2104B?"
     answercache.put(q, "Follow SOP-CDU2-014 step 5 [SOP-CDU2-014 p.3].",
-                    citations=["SOP-CDU2-014 p.3"],
+                    username="admin", citations=["SOP-CDU2-014 p.3"],
                     verification={"ok": True, "verified": [],
                                   "unverified": [], "summary": "ok"})
 

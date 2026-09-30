@@ -24,13 +24,32 @@ SECURITY_CLAIMS: list[dict] = [
         ],
     },
     {
-        "text": "Administrator-only: user approval, the Admin panel and the "
-                "Global-mode switch. (Operator and employee currently have "
-                "the same rights.)",
+        "text": "Roles are enforced where each action runs, not by hiding "
+                "buttons: employees ask and read; operators can also run "
+                "code and generate files through the approval gate; "
+                "administrators can also manage users, the corpus, Global "
+                "mode and the audit export. Every refusal is audited.",
         "evidence": [
+            "tests/test_rbac.py::test_every_role_against_every_permission",
+            "tests/test_rbac.py::"
+            "test_employee_code_request_is_denied_before_the_gate",
             "tests/test_security_claims.py::"
             "test_admin_panel_is_admin_only",
             "tests/test_global_mode.py::test_only_admin_can_toggle",
+        ],
+    },
+    {
+        "text": "Cached answers and generated files are private to the user "
+                "(and chat) that produced them; an administrator can see "
+                "other users' only on the Admin page, and every such view is "
+                "audited.",
+        "evidence": [
+            "tests/test_isolation.py::"
+            "test_user_b_never_gets_user_a_cached_answer_in_the_app",
+            "tests/test_isolation.py::"
+            "test_user_b_never_sees_user_a_files_in_the_app",
+            "tests/test_isolation.py::"
+            "test_admin_view_of_other_users_outputs_is_audited",
         ],
     },
     {
@@ -173,5 +192,7 @@ LIMITS: list[str] = [
     "fetcher and the code sandbox are separate processes with their own "
     "controls; a host firewall rule is the machine-wide guarantee.",
     "Deleting the audit log outright is not detectable from the log itself.",
-    "Roles beyond administrator are not yet differentiated.",
+    "Roles and per-user privacy are enforced by this app. Anyone with "
+    "operating-system access to the data folder can read its files "
+    "directly; protect it with OS permissions or disk encryption.",
 ]

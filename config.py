@@ -112,6 +112,10 @@ TAG_PATTERN = r"\b(?:[A-Z]{1,5}-\d{2,4}(?:-\d{2,5})?[A-Z]?|[A-Z]{2,6}-[A-Z0-9]{2
 OCR_TRIGGER_CHARS = 90
 OCR_DPI = 300                 # render resolution for OCR
 OCR_LANG = "eng"
+# Rebuild from the UI (and scripts/demo_reset.py) reads scanned pages, images
+# and drawings with core/vision.py: OCR plus a tiled transcription by the
+# routed vision model. Off = OCR only (faster; no vision model needed).
+INDEX_WITH_VISION = os.environ.get("SIH_INDEX_WITH_VISION", "1") != "0"
 # Windows installs Tesseract here by default. Left as None = "find it on PATH".
 TESSERACT_CMD = os.environ.get("SIH_TESSERACT_CMD") or None
 TESSERACT_WINDOWS_GUESSES = [

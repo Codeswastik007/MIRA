@@ -345,12 +345,33 @@ def failed_documents() -> list[dict]:
             if not d.get("ok") or d.get("chunks", 0) == 0]
 
 
-def save_upload(filename: str, data: bytes, *, username: str) -> Path:
-    """Store a file added through the UI and audit who added what. Only the
-    base name of the client-supplied filename is kept, so it always lands
-    inside config.UPLOADS."""
+def rebuild(user: dict, *, progress=None) -> dict:
+    """Rebuild the index from the UI. Administrators only (checked here and
+    audited if refused). Scanned pages, images and drawings are read with
+    core/vision.py (OCR + tiled vision transcription) when
+    config.INDEX_WITH_VISION is on. Every user's cached answers are dropped,
+    since they were grounded in the old index."""
+    from core import answercache, audit, rbac
+    rbac.require(user, "corpus.rebuild", detail={"action": "kb.rebuild"})
+    audit.log("kb.rebuild_requested",
+              {"vision": bool(config.INDEX_WITH_VISION)},
+              actor=user.get("username", "?"))
+    rep = build_index(progress=progress,
+                      allow_vision=bool(config.INDEX_WITH_VISION))
+    answercache.clear()
+    return rep
+
+
+def save_upload(filename: str, data: bytes, *, user: dict) -> Path:
+    """Store a file added through the UI and audit who added what.
+    Administrators only (checked here, refusal audited). Only the base name
+    of the client-supplied filename is kept, so it always lands inside
+    config.UPLOADS."""
     import hashlib
-    from core import audit
+    from core import audit, rbac
+
+    rbac.require(user, "corpus.upload", detail={"filename": str(filename)})
+    username = user.get("username", "?")
 
     name = Path(str(filename).replace("\\", "/")).name.strip() or "upload"
     dest = Path(config.UPLOADS) / name

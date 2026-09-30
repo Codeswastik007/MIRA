@@ -58,7 +58,17 @@ CREATE TABLE IF NOT EXISTS global_sources (
     added_by    TEXT NOT NULL,
     created_at  REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS files (
+    filename    TEXT PRIMARY KEY,
+    path        TEXT NOT NULL,
+    username    TEXT NOT NULL,
+    chat_id     TEXT NOT NULL DEFAULT '',
+    kind        TEXT DEFAULT '',
+    size_kb     REAL DEFAULT 0,
+    created_at  REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id);
+CREATE INDEX IF NOT EXISTS idx_files_owner ON files(username, chat_id);
 CREATE INDEX IF NOT EXISTS idx_sources_chat ON global_sources(chat_id);
 CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(username);
 """
@@ -199,3 +209,54 @@ def remove_source(chat_id: str, source_id: str) -> None:
     with _cursor() as cur:
         cur.execute("DELETE FROM global_sources WHERE chat_id=? AND id=?",
                    (chat_id, source_id))
+
+
+# ---------------------------------------------------------------------------
+# Generated files: who made each one, in which chat
+# ---------------------------------------------------------------------------
+# A file lands in the shared config.GENERATED folder, so ownership is kept
+# here. The chat page lists only the signed-in user's files for the open
+# chat; a file with no owner record is shown to nobody but an administrator.
+def record_file(*, filename: str, path: str, username: str,
+                chat_id: str = "", kind: str = "", size_kb: float = 0.0
+                ) -> None:
+    init()
+    with _cursor() as cur:
+        cur.execute("INSERT OR REPLACE INTO files (filename, path, username, "
+                   "chat_id, kind, size_kb, created_at) "
+                   "VALUES (?,?,?,?,?,?,?)",
+                   (filename, path, username, chat_id or "", kind,
+                    float(size_kb or 0), time.time()))
+
+
+def list_files(username: str, chat_id: str | None = None) -> list[dict]:
+    """This user's files (for one chat, if given), newest first."""
+    init()
+    with _cursor() as cur:
+        if chat_id is None:
+            cur.execute("SELECT * FROM files WHERE username=? "
+                       "ORDER BY created_at DESC", (username,))
+        else:
+            cur.execute("SELECT * FROM files WHERE username=? AND chat_id=? "
+                       "ORDER BY created_at DESC", (username, chat_id))
+        return [dict(r) for r in cur.fetchall()]
+
+
+def file_owners() -> list[str]:
+    init()
+    with _cursor() as cur:
+        cur.execute("SELECT DISTINCT username FROM files ORDER BY username")
+        return [r["username"] for r in cur.fetchall()]
+
+
+def view_user_outputs(viewer: dict, owner: str) -> dict:
+    """An administrator looks at another user's cached answers and files.
+    Checked server-side (outputs.view_all) and audited every time."""
+    from core import answercache, audit, rbac
+    rbac.require(viewer, "outputs.view_all", detail={"owner": owner})
+    answers = answercache.entries(owner)
+    files = list_files(owner)
+    audit.log("admin.outputs_viewed",
+              {"owner": owner, "answers": len(answers), "files": len(files)},
+              actor=viewer.get("username", "?"))
+    return {"owner": owner, "answers": answers, "files": files}

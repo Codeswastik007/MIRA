@@ -56,9 +56,19 @@ Ollama (local)  ◄── qwen2.5:7b-instruct (chat) · nomic-embed-text (embedd
 pip install -r requirements.txt
 
 # 2. Make sure Ollama is running with the models pulled
-#    (set the Ollama settings in "Ollama settings" below first)
-ollama pull qwen2.5:7b-instruct
-ollama pull nomic-embed-text
+#    (set the Ollama settings in "Ollama settings" below first).
+#    These are the five models the router uses on the reference laptop
+#    (RTX 3050 6 GB, 16 GB RAM), about 14 GB of downloads in total:
+ollama pull llama3.2:3b             # 2.0 GB  document Q&A, drafting, extraction
+ollama pull qwen2.5-coder:7b        # 4.7 GB  code and calculations
+ollama pull qwen2.5:7b              # 4.7 GB  general 7B chat model
+ollama cp qwen2.5:7b qwen2.5:7b-instruct   # same weights under the registry's tag, no second download
+ollama pull granite3.2-vision:2b    # 2.4 GB  vision: scans, drawings, photos
+ollama pull nomic-embed-text        # 0.3 GB  embeddings for search
+ollama list                         # all five, plus the qwen2.5:7b-instruct alias
+#    Different hardware? The Models page (or router.recommend()) says
+#    which models fit. `ollama serve` is only needed if the Ollama app
+#    isn't already running.
 ollama serve
 
 # 3. Set your admin password (required on every start; the app refuses to run

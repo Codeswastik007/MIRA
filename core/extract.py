@@ -10,9 +10,16 @@ taken is recorded so the UI can show it:
     PDF  -> native text layer            (fast, exact)
          -> table extraction             (pdfplumber, for grid-heavy pages)
          -> OCR at 300 dpi               (only pages with almost no text)
+         -> + vision transcription       (same pages, when allow_vision)
     DOCX -> paragraphs + tables
     XLSX -> one text block per sheet, values not formulas
-    PNG/JPG -> vision model, else OCR
+    PNG/JPG -> OCR + vision transcription (when allow_vision)
+
+Vision reading goes through core/vision.py, the same pipeline the scorecard
+and live check use: the routed vision model transcribes overlapping tiles
+of the page, so small print survives. Its text is indexed ALONGSIDE the OCR
+text (OCR is exact about characters, vision keeps layout and reads what OCR
+garbles), labelled so the answering model knows which is which.
     TXT/MD -> as-is
 
 Deliberate dependency choice: page rendering uses pypdfium2, which ships as a
@@ -318,29 +325,36 @@ def extract_pdf(path: Path, allow_ocr: bool = True,
                 continue
 
             # Almost no text: this page is a scan.
+            got: list[str] = []
+            chars = 0
+            ocr_text = ""
             if allow_ocr:
                 png = _render_page_png(path, i - 1, config.OCR_DPI)
                 ocr_text = _ocr_bytes(png) if png else ""
                 if len(ocr_text.strip()) >= 20:
                     paths_used.add("ocr")
                     blocks.append({"text": ocr_text, "page": i, "kind": "ocr"})
-                    page_report.append({"page": i, "path": "ocr",
-                                        "chars": len(ocr_text.strip()),
-                                        "tables": 0})
-                    continue
-                notes.append(f"page {i}: OCR produced almost nothing "
-                             f"({len(ocr_text.strip())} chars)")
+                    got.append("ocr")
+                    chars += len(ocr_text.strip())
+                else:
+                    notes.append(f"page {i}: OCR produced almost nothing "
+                                 f"({len(ocr_text.strip())} chars)")
 
             if allow_vision:
-                png = _render_page_png(path, i - 1, 150)
-                if png:
-                    vt = _vision_on_bytes(png, f"{path.name} page {i}")
-                    if vt:
-                        paths_used.add("vision")
-                        blocks.append({"text": vt, "page": i, "kind": "vision"})
-                        page_report.append({"page": i, "path": "vision",
-                                            "chars": len(vt), "tables": 0})
-                        continue
+                vt, err = _vision_reading(path, i, f"{path.name} page {i}",
+                                          ocr_text=ocr_text)
+                if vt:
+                    paths_used.add("vision")
+                    blocks.append({"text": vt, "page": i, "kind": "vision"})
+                    got.append("vision")
+                    chars += len(vt)
+                elif err:
+                    notes.append(f"page {i}: vision reading skipped ({err})")
+
+            if got:
+                page_report.append({"page": i, "path": "+".join(got),
+                                    "chars": chars, "tables": 0})
+                continue
 
             paths_used.add("failed")
             page_report.append({"page": i, "path": "no_text_recovered",
@@ -463,24 +477,35 @@ def extract_xlsx(path: Path, max_rows: int = 400) -> dict:
 # ---------------------------------------------------------------------------
 # Images
 # ---------------------------------------------------------------------------
-def _vision_on_bytes(png: bytes, label: str) -> str:
-    """Run the vision model on raw bytes by way of a temp file."""
+VISION_LABEL = ("[Vision transcription of {label} by {model}. A machine "
+                "reading: digits can be misread; where it disagrees with the "
+                "OCR text of the same page, trust the OCR text.]")
+
+
+def _vision_reading(path: Path, page: int, label: str, ocr_text: str = ""
+                    ) -> tuple[str, str | None]:
+    """Tiled transcription of one page or image by the routed vision model
+    (core/vision.py), keeping only the lines that add something the page's
+    OCR text does not already have. Returns (labelled text, None) or
+    ("", why not).
+
+    Why only novel lines: on the live run, indexing granite's whole reading
+    of the scanned handover log added three scrambled, misread copies of
+    text OCR had read correctly ("Plan S2", "D. Pratt"), and the answer to
+    the night-shift question went from 5 s to 30-74 s, once ending in a raw
+    tool call. On the P&ID, three of four tiles were refusals."""
     try:
-        from core import llm
-        tmp = Path(config.SANDBOX) / f"_vision_{int(time.time()*1000)}.png"
-        tmp.write_bytes(png)
-        try:
-            r = llm.describe_image(tmp)
-        finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        if r.get("ok") and r.get("text"):
-            return f"[Vision model reading of {label}]\n" + r["text"]
-    except Exception:  # noqa: BLE001
-        return ""
-    return ""
+        from core import vision
+        v = vision.transcribe(vision.load_image(path, page), actor="kb")
+    except Exception as exc:  # noqa: BLE001
+        return "", f"{type(exc).__name__}: {exc}"
+    if not v.get("ok") or not (v.get("text") or "").strip():
+        return "", v.get("error") or "no text"
+    extra = vision.novel_lines(v["text"], ocr_text)
+    if not extra.strip():
+        return "", "the vision reading added nothing beyond the OCR text"
+    return (VISION_LABEL.format(label=label, model=v.get("model")) + "\n"
+            + extra.strip()), None
 
 
 def extract_image(path: Path, allow_vision: bool = True,
@@ -489,6 +514,7 @@ def extract_image(path: Path, allow_vision: bool = True,
     paths_used: list[str] = []
     notes: list[str] = []
 
+    text = ""
     if allow_ocr and tesseract_available():
         text = _ocr_bytes(path.read_bytes())
         if len(text.strip()) >= 30:
@@ -496,23 +522,16 @@ def extract_image(path: Path, allow_vision: bool = True,
             paths_used.append("ocr")
 
     if allow_vision:
-        try:
-            from core import llm
-            r = llm.describe_image(path)
-            if r.get("ok") and r.get("text"):
-                blocks.append({
-                    "text": f"[Vision model reading of {path.name}]\n"
-                            + r["text"],
-                    "page": 1, "kind": "vision"})
-                paths_used.append("vision")
-            elif r.get("error"):
-                notes.append(str(r["error"]))
-        except Exception as exc:  # noqa: BLE001
-            notes.append(f"vision model unavailable: {exc}")
+        vt, err = _vision_reading(path, 1, path.name, ocr_text=text)
+        if vt:
+            blocks.append({"text": vt, "page": 1, "kind": "vision"})
+            paths_used.append("vision")
+        elif err:
+            notes.append(f"vision reading skipped ({err})")
 
     if not blocks:
-        notes.append("No text recovered from image. Install Tesseract or pull "
-                     f"the vision model ({config.VISION_MODEL}).")
+        notes.append("No text recovered from image. Install Tesseract, or "
+                     "install a vision model and rebuild with vision on.")
     return {"blocks": blocks, "pages": 1, "extraction_paths": paths_used,
             "notes": notes, "page_report": []}
 

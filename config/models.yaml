@@ -20,7 +20,10 @@
 #   vram_gb       Approximate VRAM needed to run fully on the GPU (weights +
 #                 KV cache + compute graph at config.NUM_CTX). Entries marked
 #                 "measured" come from `ollama ps` on an RTX 3050 6 GB laptop
-#                 with Ollama 0.34.4, 2026-09-29; the rest are estimates.
+#                 with Ollama 0.34.4 on 2026-09-30, with OLLAMA_FLASH_ATTENTION=1
+#                 and OLLAMA_KV_CACHE_TYPE=q8_0 (see README "Ollama settings").
+#                 Without those settings (f16 KV cache) models need 0.2-0.4 GB
+#                 more. The rest are estimates.
 #   context       Maximum context length (tokens).
 #   license       As published by the model's authors. Check before shipping.
 #   quality       Relative 1-10 per capability. Tune these; they are opinions.
@@ -39,7 +42,7 @@ models:
     params_b: 7.6
     download_gb: 4.7
     ram_gb: 5.9
-    vram_gb: 5.4          # measured: 5.38 GB at num_ctx 8192
+    vram_gb: 5.15         # measured (q8_0 KV): 5.15 GB at num_ctx 8192; f16 KV 5.38
     context: 32768
     license: Apache-2.0
     quality: {chat: 8, reasoning: 7, code: 6, tools: 8}
@@ -75,7 +78,7 @@ models:
     params_b: 3.2
     download_gb: 2.0
     ram_gb: 3.4
-    vram_gb: 3.1          # measured: 3.11 GB at num_ctx 8192
+    vram_gb: 2.67         # measured (q8_0 KV): 2.67 GB at num_ctx 8192; f16 KV 3.11
     context: 131072
     license: Llama 3.2 Community License
     quality: {chat: 6, reasoning: 5, tools: 6}
@@ -100,7 +103,7 @@ models:
     params_b: 7.6
     download_gb: 4.7
     ram_gb: 5.9
-    vram_gb: 5.4          # measured: 5.38 GB at num_ctx 8192
+    vram_gb: 5.15         # measured (q8_0 KV): 5.15 GB at num_ctx 8192; f16 KV 5.38
     context: 32768
     license: Apache-2.0
     quality: {chat: 6, reasoning: 6, code: 9, tools: 7}
@@ -160,7 +163,7 @@ models:
     params_b: 2.5
     download_gb: 2.4
     ram_gb: 2.7
-    vram_gb: 2.4          # measured: 2.39 GB at num_ctx 8192
+    vram_gb: 2.08         # measured (q8_0 KV): 2.08 GB at num_ctx 8192; f16 KV 2.39
     context: 16384
     license: Apache-2.0
     quality: {chat: 3, vision: 7, reasoning: 3, tools: 2}

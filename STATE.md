@@ -2,20 +2,23 @@
 
 _Original audit: 2026-09-29 at commit `639e27c` (sections 1–10 below
 started as that audit and have been updated pass by pass). Last updated
-2026-09-30 after pass 4 (`3eefdbd`) and the GPU/VRAM investigation that
-followed it. **A new session should read "Start here" first, then CLAUDE.md.**_
+2026-09-30 after pass 5 (per-user isolation, real roles, vision indexing,
+setup docs, q8_0 VRAM figures; **not committed yet**). **A new session
+should read "Start here" first, then CLAUDE.md.**_
 
 ---
 
 ## Start here (state as of 2026-09-30)
 
 ### Where the code is
-- Branch `main`. All four passes are committed; the working tree was clean
-  when this was written:
+- Branch `main`. Passes 1–4 are committed:
   - Pass 1: `1bcda68` … `1f6369b`
   - Pass 2: `20ab93f`
   - Pass 3 (router): `34f05bf`
   - Pass 4 (real-model fixes): `3eefdbd`
+  - **Pass 5** (isolation, roles, vision indexing, docs, VRAM figures): in
+    the working tree, **uncommitted** when this was written. See "Pass 5"
+    in §0.
 - Runtime data is untracked: `data/chats.db`, `data/index/`, `data/logs/`,
   `data/generated/` and `accounts.db` were removed from the index. Only
   `data/documents/` (the corpus) and `data/eval/` (golden sets) are tracked.
@@ -43,7 +46,8 @@ followed it. **A new session should read "Start here" first, then CLAUDE.md.**_
   it again from the Start menu.
 - **Brave is set to the integrated GPU** (Windows Settings → Display →
   Graphics). While it ran on the NVIDIA GPU it held ~1 GB of VRAM.
-- Installed models, all registered in `config/models.yaml`:
+- Installed models, all registered in `config/models.yaml` (README step 2
+  has the exact `ollama pull` / `ollama cp` commands and sizes):
   - `llama3.2:3b`
   - `qwen2.5:7b-instruct` (also installed as the alias `qwen2.5:7b`; the
     router uses the tag)
@@ -76,10 +80,10 @@ attention on and a q8_0 KV cache:
   recalibration was needed after the q8_0 change**: the outcomes are
   identical.
 - `config/models.yaml` `vram_gb` for the four installed chat/vision models
-  is the **older f16-KV measurement** (5.4 / 5.4 / 3.1 / 2.4). The
-  q8_0-measured figures are 5.15 / 5.15 / 2.67 / 2.08. The difference changes
-  no routing decision; update the registry only if you want it to match the
-  current Ollama config exactly.
+  now holds these **q8_0 measurements** (5.15 / 5.15 / 2.67 / 2.08; pass 5).
+  They assume the two Ollama settings above; with an f16 KV cache each needs
+  0.2–0.4 GB more. The routing outcome is the same either way
+  (`tests/test_registry.py::test_measured_vram_is_the_q8_0_figure_and_routing_is_unchanged`).
 
 ### Resulting routing on this laptop
 | Task | Model | Placement |
@@ -95,17 +99,18 @@ live checks the split 7B scored 2/5 at 12–31 s, against the 3B's 3/5 at
 at 3× the latency.
 
 ### How to verify the current state (in this order)
-- `.venv/Scripts/python -m pytest`: **421 passed** (~2.5 min, no models
-  needed).
+- `.venv/Scripts/python -m pytest`: **462 passed** (~3.2 min, no
+  models needed).
 - `.venv/Scripts/python launch.py --check`: preflight (needs
   `ADMIN_PASSWORD`, 8+ chars).
 - `.venv/Scripts/python scripts/eval_retrieval.py`: **13/15 all-docs,
   15/15 any-doc, 28/29 facts** (retrieval only).
-- `.venv/Scripts/python scripts/live_check.py`: real models; the last two
-  runs were **7/9** each (details in "Pass 4").
+- `.venv/Scripts/python scripts/live_check.py`: real models. It now
+  builds its index the way the UI rebuild does (OCR + vision). Final pass-5
+  run: **7/9**, the same two failures as pass 4 (all runs are in "Pass 5").
 - `.venv/Scripts/python scripts/eval_router.py`: full scorecard, about 25
-  min. Last run: **routed 15/25**. A copy is in the local (gitignored)
-  `data/scorecards/latest.json`.
+  min. Last run (pass 4; not re-run in pass 5): **routed 15/25**. A copy is
+  in the local (gitignored) `data/scorecards/latest.json`.
 
 ### Open issues, most important first
 1. **Document Q&A quality is bound by the 3B model**: 7/15 on the
@@ -116,20 +121,22 @@ at 3× the latency.
 2. **Graders are strict substring checks** (`must_contain`), so
    paraphrases and date formats fail. Answers are now stored in the
    scorecard JSON for review.
-3. **Vision isn't used when indexing from the UI**
-   (`kb.build_index(allow_vision=False)`), and there's no chat-time image
-   attachment. `core/vision.py` is only used by the scorecard and the live
-   check so far.
-4. **Cross-user leakage:** the answer cache and the "Files produced" list
-   are shared across users (bugs 10–11).
-5. **Roles are cosmetic** beyond admin: operator = employee, and any
-   approved user can approve code/file tools.
-6. **Plant Watch rules other than the limit rule are noisy**: duplicate
+3. **Vision:** a rebuild now reads scans, images and drawings with
+   `core/vision.py` and indexes only what it adds beyond OCR (pass 5). With
+   granite3.2-vision:2b that is **nothing** on this corpus: its readings
+   are refusals or misread copies of lines OCR already has, so drawings are
+   still indexed from their (garbled) OCR text only. There's also no
+   chat-time image attachment.
+4. **Plant Watch rules other than the limit rule are noisy**: duplicate
    "91 days overdue", the "expired certification" hit on the INC evidence
    section, and `blocked_work`'s lead-time parsing.
-7. **Router:** one model per question (no per-step re-routing); the
+5. **Router:** one model per question (no per-step re-routing); the
    keyword classifier; the LLM tiebreak is untested with a real model;
    Global-mode answers are untested with a real model.
+6. **Bug 12:** with several native tool calls in one reply, only the first
+   runs, but all are recorded in the history.
+7. **Auth hardening:** 6-character user passwords, no lockout or rate
+   limit. Uploads have no size limit.
 8. **Requirement gaps** (see §6):
    - R3a: no file read/write tool;
    - R3c: no spreadsheet-into-sandbox tool;
@@ -146,14 +153,14 @@ at 3× the latency.
   - add a date/paraphrase-tolerant grader so the scorecard reflects answer
     quality rather than wording.
 - **Vision:**
-  - wire `core/vision.py` into `extract.extract_image` / `build_index` for
-    PNG/JPG and scanned pages that OCR poorly;
   - try `qwen2.5vl:3b` (3.2 GB, fits the GPU; non-commercial licence) on
-    the scorecard.
-- **Fix bugs 10–11** (per-user answer cache and generated-files list), then
-  give roles real permissions.
-- **Update `config/models.yaml` `vram_gb`** to the q8_0 measurements, noting
-  that they assume `OLLAMA_KV_CACHE_TYPE=q8_0`.
+    the scorecard;
+  - add a chat-time "attach an image" flow using `core/vision.py`.
+- **Retrieval eval with vision:** `scripts/eval_retrieval.py` still builds
+  an OCR-only index, so its numbers stay comparable with passes 1–4. Add a
+  `--vision` run to measure what the vision text adds (or costs).
+- **Fix bug 12** (multiple native tool calls), then auth hardening
+  (lockout, stronger user passwords, upload size limit).
 
 ---
 
@@ -351,6 +358,51 @@ Routing beats every single model. On this GPU the 7B is not better at document Q
 - **History:** the old `accounts.db` hashes remain in git history.
 - **Deprecations:** Streamlit warns that `use_container_width` is deprecated (it still works in 1.64).
 
+_Resolved in pass 5: the answer cache and "Files produced" are now per user
+(bugs 10–11); roles are real; vision is used when indexing from the UI; the
+registry VRAM figures match q8_0._
+
+### Pass 5 (uncommitted working tree): isolation, roles, vision indexing, docs, VRAM
+
+| Item | What changed | Regression tests |
+|---|---|---|
+| 1. Setup docs | README step 2 lists the five models the router uses, with download sizes (~14 GB total), plus `ollama cp qwen2.5:7b qwen2.5:7b-instruct` (the registry's tag, same weights, no second download). The README also gained an "Ollama settings" section (flash attention, q8_0 KV cache, restart, how to check `server.log`). CLAUDE.md's stale figures ("~4.3 GB", "~18 tok/s") and the "still tracked" note are fixed, and it has rule 13 (roles and per-user data). | `test_repo_hygiene.py` +2: every router model is in README step 2 with a size that matches the registry, the `ollama cp` step is present, and CLAUDE.md has none of the stale facts |
+| 2. Per-user isolation | **Answer cache:** every entry stores its owner (and the chat it came from), and lookups, including the "similar question" match, see only the asking user's entries. Old unowned entries are never served. **Files:** a new `files` table in `chats.db` records who made each generated file, in which chat (written by the agent when a file is made). The chat page lists only the signed-in user's files for the open chat; unowned or legacy files are shown to nobody. **Admins** see other users' answers and files only on Admin → "User Outputs", via `chatstore.view_user_outputs`, which checks `outputs.view_all` and writes `admin.outputs_viewed` (owner, counts) to the audit chain every time. | `test_isolation.py` (7). In the real app: user B asks A's exact question and gets no cache hit and never sees A's answer, while A still does; B never sees A's file, even after forcing A's chat id into the session; A's file is shown only in the chat where it was made; the admin's view is audited, and the admin's own chat doesn't show A's files |
+| 3. Real roles | New **`core/rbac.py`**: one table of 11 permissions. **Employee:** read only (ask, read answers and sources, Watch, corpus list). **Operator:** plus run code and generate files, and approve those steps. **Admin:** plus corpus upload and rebuild, clearing everyone's cache, Global mode (use and switch), user management, audit export, other users' outputs. **Enforced where the action runs:** the agent doesn't offer a role's forbidden tools, refuses them when requested (native or written as text) *before* the approval gate, refuses an approval by a role that can't approve, and checks again before running. `kb.save_upload(user=)`, `kb.rebuild(user)`, `answercache.clear_all(user)`, `audit.export_report_for(user)`, `chatstore.view_user_outputs(viewer, owner)`, `globalfetch` and the Admin page all check the role. Every refusal is audited as `rbac.denied` (permission, role, tool/stage or action). An agent defaults to the **least-privileged role**; the app passes the user's role and updates it on every run (a demotion applies at once); scripts pass `operator`. The system prompt tells a restricted role's model that calculations and files are not available, and not to compute numbers itself. The **Security page** shows the permission table and the tests behind each row; the claims were updated. | `test_rbac.py` (19): a matrix test per permission that tries all three roles through the real enforcement point and checks the audit record for every refusal; forbidden tools not offered; a text tool call is refused too; role change on an open chat; an employee in the real app never sees an approval card or corpus actions; the page table equals `rbac.table()`; every permission names existing tests. Mutation-checked: disabling the agent's check fails 5 tests, and disabling cache scoping fails 3. |
+| 4. Vision when indexing | `extract` reads scanned PDF pages and images through **`core/vision.py`** (tiled transcription by the routed vision model), the same pipeline the scorecard and live check use. **Only the lines that add something beyond the page's OCR text are indexed** (`vision.novel_lines`), labelled with the model and a note that its digits are less reliable than OCR. Refusal tiles ("I need an image to analyze...") are dropped in `vision.transcribe`, which also helps extraction. A missing vision model, or a reading that adds nothing, is recorded as a note, never fatal. **Rebuild from the UI** (`kb.rebuild`) uses it when `config.INDEX_WITH_VISION` is on (default; `SIH_INDEX_WITH_VISION=0` turns it off). `demo_reset.py` does the same (`--no-vision` to skip), and so does `live_check.py`. `llm.describe_image` is no longer used by indexing. **Why only novel lines:** on the first live run, indexing granite's whole reading added three scrambled, misread copies of the handover log ("Plan S2", "D. Pratt", "He work order placed"). The night-shift answer went from 5 s to 30–74 s (6 model calls), and once ended as a raw tool call. On the P&ID, 3 of 4 tiles were refusals. | `test_vision_index.py` (10): scan → OCR + vision blocks; drawing → vision block; native pages never call vision; vision off or unavailable keeps OCR and says why; the built index contains the vision text; **the real app's Rebuild button passes `allow_vision=True`**; demo_reset uses the same switch; refusal tiles dropped; only lines OCR didn't read are kept (on text from the live run); a reading that adds nothing is not indexed |
+| Found live: raw tool call shown as the answer | llama3.2:3b wrote `{"name": "generate_document", "parameters": {...` cut off mid-string (invalid JSON, so unparseable). `looks_like_tool_call` only recognised `"arguments"`, so it was shown to the user as the answer (breaks rule 11). It now also recognises `"parameters"` and `"args"`, so the agent asks the model to retry. | `test_live_fixes.py::test_truncated_call_with_parameters_key_is_never_an_answer` (the exact live reply) |
+| 5. VRAM figures | `config/models.yaml` `vram_gb` = the q8_0 measurements (5.15 / 5.15 / 2.67 / 2.08), with the f16 figures in comments. | `test_registry.py` +1: the figures, and the reference-laptop routing (doc Q&A → llama3.2:3b on GPU, calculation → coder 7B not fully on GPU, vision → granite on GPU) is unchanged |
+
+**Live end-to-end check** (`scripts/live_check.py`; real models; index built like the UI rebuild, OCR + vision), 2026-09-30:
+
+| Run | Code | Result | What differed |
+|---|---|---|---|
+| A | whole vision reading indexed | 6/9 | Night-shift question answered with a **raw `generate_document` call** (the guard bug above), 29.9 s |
+| B | + tool-call guard fix | 7/9 | Night-shift question passed, but took **74 s over 6 model calls** (5 s in pass 4) |
+| Control | vision indexing **off** (`SIH_INDEX_WITH_VISION=0`), questions only | 2/5 | Night shift passed in 5.0 s, 1 call; HAZOP missed H7-03 (3B variance: it passed in every other run) |
+| C | + only novel vision lines indexed | 6/9 | Night shift answered correctly, but cited the incident report (which retells the same night) instead of SHL-2026-08-27: citation-choice variance, same index as the control run |
+| **D** | **final code** | **7/9** | Same two failures as pass 4 |
+
+Run D in detail:
+
+| Check | Result | Model |
+|---|---|---|
+| Q: August vibration reading vs alert limit | FAIL 6.5 s (9.4 handheld, not 9.6 logged; as in pass 4) | llama3.2:3b, warm |
+| Q: Root cause of the seal failure | FAIL 7.4 s (omits 0.19 mm; as in pass 4) | llama3.2:3b |
+| Q: Seal kit in stock for MOC-2026-0087 (2 hops) | PASS 11.1 s | llama3.2:3b |
+| Q: Night shift handover 27 Aug (scanned doc) | PASS 18.4 s | llama3.2:3b |
+| Q: HAZOP Node 7 overdue actions | PASS 18.1 s | llama3.2:3b |
+| Calculation via approval gate + sandbox | PASS 24.7 s (cold 13.4 s load) | qwen2.5-coder:7b (split) |
+| DOCX + XLSX via approval gate | PASS 43.2 s | llama3.2:3b |
+| Vision: P&ID (OCR + granite + extraction) | PASS 31.2 s, 5/5 fields (granite alone 0/5) | granite3.2-vision:2b |
+| Vision: scanned handover log | PASS 26.6 s, 5/5 fields (granite alone 2/5) | granite3.2-vision:2b |
+
+**What vision indexing adds on this corpus today: nothing.** With the novel-lines filter, granite3.2-vision:2b's tiled readings of the scanned log and the P&ID added no line that OCR hadn't read, or were refusals (`vision-read=[]`, 90 chunks, the same as OCR-only). The rebuild costs ~70 s instead of ~30 s. The pipeline is in place for a better vision model (e.g. `qwen2.5vl:3b`) or for photos OCR can't read. `SIH_INDEX_WITH_VISION=0` skips it.
+
+The live check's scripts run as `operator` (they approve the calculation and the files).
+
+**Test suite: 462 passed** (was 421), ~3.2 min, no models needed. **Retrieval eval:** not re-run; `eval_retrieval.py` still builds an OCR-only index, and no retrieval code changed.
+
 ---
 
 ## 1. Repo map
@@ -514,22 +566,22 @@ subprocesses or other processes. The README states this honestly.
 
 | Feature | State |
 |---|---|
-| Login / register / admin approval / roles | Works. Roles are cosmetic: operator and employee have identical rights. |
-| Private chat with tool-calling agent | Works in code (live verification pending, §3b) |
+| Login / register / admin approval / roles | Works. Roles are enforced (pass 5): employee reads, operator also runs code and makes files, admin manages. Permission table on the Security page. |
+| Private chat with tool-calling agent | Works with real models (live check, pass 4/5) |
 | Approval gate for code and file tools | Works (the UI shows the exact args or code) |
 | Hybrid retrieval with tag boosting | Works |
 | Citation verification + inline "unverified" marks | Works, but lenient (see bug 10) |
-| Answer cache (exact + similar) | Works. Shared across all users and chats. |
+| Answer cache (exact + similar) | Works, per user (pass 5); admins can view others' on the Admin page (audited). |
 | Source viewer with highlighted passage | ✅ Works (pass 2): PDF pages boxed, scans via OCR, DOCX/XLSX/TXT as marked text, images as-is |
 | Plant Watch + conflict scan | Limit rule fixed (pass 2); the other rules still produce duplicates and one dubious hit |
-| Corpus page: upload + rebuild index + tag table | Works. Vision is off during rebuild (`allow_vision=False`). |
+| Corpus page: upload + rebuild index + tag table | Works. Admin only (enforced in `kb`). Rebuild reads scans, images and drawings with OCR + `core/vision.py` (pass 5). |
 | Security page: sandbox self-test, outbound test, attestation, audit export | Works |
 | Security page: tamper demo | ✅ Works (pass 1) |
 | Global mode: URL fetch + answer from sources | Off by default, admin-only, bannered; SSRF fixed (pass 2) |
 | Deliverables: DOCX, XLSX (+ chart), PPTX, PNG chart | Work |
 | Deliverables: PDF | ✅ Works (pass 1) |
 | Synthetic corpus generator | Present (not re-run) |
-| Eval harness for `data/eval/golden_questions.json` | **Missing** (no runner) |
+| Eval harness for `data/eval/golden_questions.json` | `scripts/eval_retrieval.py` (retrieval), `scripts/eval_router.py` (answers, per model), `scripts/live_check.py` (5 questions end to end) |
 
 ---
 
@@ -545,15 +597,15 @@ subprocesses or other processes. The README states this honestly.
 | R3c | Tool: spreadsheets | `extract.extract_xlsx` (indexing only), `outputs.make_xlsx` | **Partial.** Sheets are flattened to text for RAG. No tool to load a sheet into the sandbox for calculation, so the LLM must copy numbers into `DATA`. | Ask about the vibration log. Generate a workbook. |
 | R3d | Tool: internal doc search | `core/kb.py`, `agent._tool_search_kb` | **Done** | Any chat question. Watch the trace. |
 | R4 | Multimodal ingestion: scanned PDFs | `extract.extract_pdf` (<90 chars/page → pypdfium2 render → Tesseract) | **Done in code, verified.** OCR recovers the handover log's key facts. The committed index still has 0 chunks for it, so rebuild before the demo (after fixing `.gitattributes`). | Set `SIH_TESSERACT_CMD`, Corpus → Rebuild index, then ask "What did the night shift handover log on 27 Aug record about P-2104B?" |
-| R4b | Handwriting | `core/vision.py` | **Partial at best.** The scanned handover log (printed plus handwritten-style entries) extracts 5/5 fields with OCR + vision, but there's no dedicated handwriting test set or model. | none dedicated |
-| R4c | Engineering drawings | `core/vision.py` (OCR + tiled vision + JSON extraction), `extract.extract_image` | **Partial.** Field extraction from the P&ID: 5/5 fields in the live check and scorecard (granite alone 0/5). But indexing from the UI still uses OCR only (`allow_vision=False`), and there's no symbol understanding. | `python scripts/live_check.py --skip questions,calculation,deliverables` |
-| R4d | Photos | `core/vision.py`, `llm.describe_image` | **Partial.** The pipeline handles any image file, but there's no chat-time "attach an image" flow and no photo test set. | none |
+| R4b | Handwriting | `core/vision.py` | **Partial at best.** The scanned handover log (printed plus handwritten-style entries) extracts 5/5 fields with OCR + vision, and the index now carries its vision transcription too (pass 5). There's no dedicated handwriting test set or model. | none dedicated |
+| R4c | Engineering drawings | `core/vision.py`, `extract.extract_image`, `kb.rebuild` | **Partial.** Field extraction from the P&ID: 5/5 fields in the live check and scorecard (granite alone 0/5). Since pass 5 the index built from the UI includes the tiled vision transcription of the drawing next to its OCR text. No symbol or connectivity understanding. | Corpus → Rebuild index (admin), then ask about PID-CDU2-003; or `python scripts/live_check.py --skip questions,calculation,deliverables` |
+| R4d | Photos | `core/vision.py` | **Partial.** An uploaded photo is indexed with OCR + vision (pass 5), but there's no chat-time "attach an image" flow and no photo test set. | Upload a photo (admin), rebuild, ask about it |
 | R5 | Retrieval grounding on org docs | `core/kb.py`, `core/citecheck.py`, `agent._system_prompt` | **Done** (hybrid + tag boost + mechanical cite check). Caveat: bug 10. | Ask "What is the alert limit for P-2104B vs P-2104A?" |
 | R6 | Real deliverables: DOCX/XLSX/PPTX | `core/outputs.py`, agent tools | **Done**. PDF works as of pass 1; all 5 formats are covered by tests/test_outputs.py. | "Make a 1-page Word report / a briefing deck on P-2104B return to service" |
 | R6b | Working code as a deliverable | `core/sandbox.py` | **Partial.** Code runs and is shown in the approval card, but it is never saved or exported as a `.py` or notebook. | Approval card shows the code |
 | R6c | Calculations with steps shown | `sandbox` + approval card | **Partial.** The code is visible before running. The result shows only `Computed: <result>` in the trace. There's no step-by-step calc sheet in the answer or deliverable, and nothing forces the LLM to use the sandbox (prompt only). | none |
 | R7 | Visible proof nothing leaves the machine | `netguard.py`, Security page, title block "Egress", `audit.py` | **Done for this process.** Guard installed before Streamlit; tiles, attestation and status bar agree; the tamper drill works; every claim is test-backed (passes 1+2). The limits are stated on the page. | `python launch.py`, then Security → "Attempt an outbound connection", "Tamper with a copy and verify", and the "How each claim is tested" expander |
-| R8 | Every action logged (our rule) | `core/audit.py` callers | **Mostly done (pass 1).** Questions, logins/failed logins/logouts, cache hits, uploads, source views and named approvals are logged. Still not logged: individual LLM calls, Plant Watch "Ask about this" clicks as a separate event, and file downloads. | Admin → Activity / Audit Logs |
+| R8 | Every action logged (our rule) | `core/audit.py` callers | **Mostly done (pass 1).** Questions, logins/failed logins/logouts, cache hits, uploads, source views, named approvals, every permission refusal (`rbac.denied`) and every admin view of another user's outputs are logged. Still not logged: individual LLM calls, Plant Watch "Ask about this" clicks as a separate event, and file downloads. | Admin → Activity / Audit Logs |
 
 ---
 
@@ -566,13 +618,13 @@ subprocesses or other processes. The README states this honestly.
 | 2 | ✅ Fixed (pass 1) | The tamper demo can't tamper. It shows an error box that says "Chain intact". | `app.py:808` (compact-JSON needle vs spaced JSON in `audit.py:619`) | Security → Break the chain → Tamper |
 | 3 | ✅ Fixed (pass 1) | A fresh clone can't sign in. The committed `accounts.db` has an admin with an unknown password, so `ADMIN_PASSWORD` is ignored. | `data/accounts.db`, `app.py:68-71`, `accounts.init` | Follow the README |
 | 4 | ✅ Fixed (pass 2) | Streamlit phones `checkip.amazonaws.com` at startup, before netguard, and the egress counter shows 0 | `.streamlit/config.toml` | Start the app with a packet capture running |
-| 5 | 🔴 High | Scanned handover log and P&ID have 0 chunks in the shipped index. The multimodal story and golden q "night shift handover" fail. | `data/index/*`, `kb.build_index(allow_vision=False)` | Corpus page: 11 docs, not 13 |
+| 5 | ✅ Fixed (pass 2 + 5) | Scanned handover log and P&ID had 0 chunks in the shipped index. The index is no longer shipped; `demo_reset.py` requires both to index, and since pass 5 they're also read by the vision pipeline. | `data/index/*`, `kb.build_index` | Corpus page after a rebuild: 13 docs |
 | 6 | ✅ Fixed (pass 1) | PDF deliverable fails on a clean install | `requirements.txt` (reportlab, pypdf) | Ask for a PDF report |
 | 7 | ✅ Limit alarms fixed (pass 2); other rules still noisy | Plant Watch shows false alarms ("4.5 above the 2 limit") and conflicts shows 5 duplicate identical findings. Judges will read these. | `plantwatch._rule_limit_breach`, `conflicts.check_restriction_conflicts` | Watch → Run scan |
 | 8 | ✅ Fixed (pass 1) | Any audit record > 8 KB permanently breaks the chain. A long `generate_document` payload (logged in full in `agent.approval_requested` / `tool_used`) can trigger it. | `audit._last_record` (8 KB tail) | Log a 9 KB payload, then log again |
 | 9 | 🟠 Medium | `Agent.last_citations` is never reset between questions. Old sources count as "verified" and get stamped onto later documents' provenance. | `agent.py:334,383`, `app.py:334` | Ask about doc A, then doc B, then cite A |
-| 10 | 🟠 Medium | Answer cache is global. User X gets user Y's cached answer. A cached reply bypasses the agent, so the follow-up has no context. (Cache hits are now audited, as of pass 1.) | `app.py:488-495`, `core/answercache.py` | Ask the same question as two users |
-| 11 | 🟠 Medium | "Files produced" lists every user's generated files (and committed old ones) | `app.py:523`, `outputs.list_generated` | Log in as anyone |
+| 10 | ✅ Fixed (pass 5) | Answer cache was global: user X got user Y's cached answer. Entries now belong to their user (and record the chat); lookups never cross users. | `core/answercache.py` | `tests/test_isolation.py` |
+| 11 | ✅ Fixed (pass 5) | "Files produced" listed every user's generated files. Now only the signed-in user's files for the open chat, from an ownership ledger in `chats.db`. | `app.py`, `core/chatstore.py` | `tests/test_isolation.py` |
 | 12 | 🟡 Medium | If the model emits several native `tool_calls`, only the first runs, but all are recorded in history, so the next turn has unanswered calls | `agent.py:443-454` | Model-dependent |
 | 13 | 🟡 Medium | Sequential VRAM loading unloads the embed model on every `chat()` call, so every search reloads nomic (thrash) | `llm.use_model` + `kb._dense` | Watch `/api/ps` during a multi-step question |
 | 14 | ✅ Fixed (pass 2) | Material icons render as ligature text | `ui/theme.py` font-family overrides | Sidebar collapse arrow, password eye |
@@ -593,8 +645,8 @@ subprocesses or other processes. The README states this honestly.
    - No memory cap on Windows, so a memory bomb can freeze the demo laptop.
    - No OS-level network isolation in the child.
 3. ✅ **(Fixed in pass 2: no auto-redirects, per-hop validation, pinned DNS, no proxies, ports 80/443.)** **Fetcher SSRF bypass.** `urllib.request.urlopen` follows redirects automatically (HTTPRedirectHandler), so the "re-validate every hop" logic never runs: a public URL can 302 to `169.254.169.254` or `127.0.0.1:11434`. There's also a DNS-rebinding TOCTOU between `_check_host` and `urlopen`.
-4. **RBAC is cosmetic.** Operator and employee are identical. Any approved user can approve code execution and file writes. There are no per-role tool limits. (Approvals now record the approving username, as of pass 1.)
-5. **Cross-user data leakage.** Shared answer cache, shared generated-files list, and a single `GENERATED` folder served to everyone.
+4. ✅ **(Fixed in pass 5: `core/rbac.py`, enforced in the agent and the core functions, refusals audited.)** ~~RBAC is cosmetic.~~ Operator and employee were identical, and any approved user could approve code execution and file writes.
+5. ✅ **(Fixed in pass 5 for the cache and the file list.)** ~~Cross-user data leakage.~~ Generated files still share one folder on disk (the app only serves each user their own), and any uploaded document goes into the shared KB for all users, by design.
 6. **Auth hardening.** 6-char minimum user password and no lockout or rate limit. (Login success/failure is audited, and the admin password must be 8+ non-default characters, as of pass 1.)
 7. **Committed state.** Runtime data (accounts, chats, audit log, index, generated files) is no longer tracked. Old `accounts.db` hashes and an absolute path from the original author's machine (in historical `.pyc` files) remain in git history.
 8. **Audit limitations.** The log is writable by the app process. Deletion or truncation is undetectable (acknowledged in the README). There's no signing or anchoring of the head hash. (The 8 KB tail bug is fixed as of pass 1.)

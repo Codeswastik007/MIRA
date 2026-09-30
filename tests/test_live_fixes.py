@@ -208,6 +208,33 @@ def test_text_tool_calls_are_parsed(content):
     assert llm.looks_like_tool_call(content)
 
 
+# Pass 5 live run: llama3.2:3b wrote this (cut off mid-string, so invalid
+# JSON) and it was shown to the user as the answer.
+LIVE_TRUNCATED_CALL = (
+    '{"name": "generate_document", "parameters": {"format": "docx", "title": '
+    '"Night Shift Handover Log - P-2104B", "content_markdown": "P-2104B seal '
+    'condition and high vibration. Recommend early changeover to 05:50 '
+    'P-2104A.\\n\\nSECTION B - STANDBY EQUIPMENT STATUS\\nP-2104A confirmed '
+    'on auto-start')
+
+
+def test_truncated_call_with_parameters_key_is_never_an_answer(
+        fake_models, monkeypatch):
+    assert llm.looks_like_tool_call(LIVE_TRUNCATED_CALL)
+    assert llm.normalise_tool_calls({"content": LIVE_TRUNCATED_CALL}) == []
+    fake_models(["qwen2.5:7b-instruct"])
+    replies = iter([_reply(LIVE_TRUNCATED_CALL)])
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: next(
+        replies, _reply("The night shift recorded high vibration on P-2104B "
+                        "[SHL-2026-08-27 p.1].")))
+    events = agent_mod.Agent(role="operator").ask(
+        "What did the night shift handover log on 27 August 2026 record?")
+    answers = [e["text"] for e in events if e["type"] == "answer"]
+    assert answers and not answers[0].lstrip().startswith("{")
+    assert any(e["type"] == "tool_error" and e["name"] == "malformed tool call"
+               for e in events)
+
+
 def test_plain_answers_are_not_tool_calls():
     for text in ["INC-2026-0042 was a seal failure on P-2104B "
                  "[INC-2026-0042 p.1].", "The limits are {7.1, 11} mm/s."]:
@@ -310,7 +337,8 @@ def test_app_shows_amber_uncited_warning_and_timing(app, repo_kb, fake_models,
     captions = " ".join(c.value for c in app.caption)
     assert "cold start (model load" in captions        # 2 calls: retry
     assert "Document Q&amp;A" in captions or "Document Q&A" in captions
-    assert answercache.get("What happened in INC-2026-0042?") is None
+    assert answercache.get("What happened in INC-2026-0042?",
+                           username="admin") is None
 
 
 # --- found on the second live run -----------------------------------------------
@@ -410,14 +438,14 @@ def test_uncited_answer_gets_one_citation_retry_then_stops(fake_models,
 def test_missing_requested_deliverable_gets_one_reminder(fake_models,
                                                          monkeypatch):
     fake_models(["qwen2.5:7b-instruct"])
-    ag = agent_mod.Agent()
+    ag = agent_mod.Agent(role="operator")
     ag.last_question = "Create a Word report and an Excel workbook"
     ag.made_files = ["report_x.docx"]
     ag._deliverables_nudged = False
     nudge = ag._deliverables_nudge()
     assert "xlsx" in nudge and "generate_spreadsheet" in nudge
     assert ag._deliverables_nudge() is None                 # only once
-    ag2 = agent_mod.Agent()
+    ag2 = agent_mod.Agent(role="operator")
     ag2.last_question = "Create a Word report"
     ag2.made_files = ["report_x.docx"]
     ag2._deliverables_nudged = False
@@ -461,7 +489,7 @@ def test_drawing_is_tiled_as_a_grid():
 
 def test_deliverable_request_with_nothing_made_gets_reminder(fake_models):
     fake_models(["qwen2.5:7b-instruct"])
-    ag = agent_mod.Agent()
+    ag = agent_mod.Agent(role="operator")
     ag.last_question = "Create a Word report and an Excel workbook"
     ag.made_files = []
     ag._deliverables_nudged = False

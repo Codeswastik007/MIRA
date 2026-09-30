@@ -123,3 +123,27 @@ def test_adding_a_model_is_one_entry_and_no_code(tmp_path, monkeypatch,
     # And it is still refused for a task it cannot do.
     assert router.route("vision", force="granite-code:8b", log=False).model \
         is None
+
+
+# --- pass 5: registry VRAM is the q8_0 measurement ---------------------------
+Q8_0_MEASURED = {"qwen2.5:7b-instruct": 5.15, "qwen2.5-coder:7b": 5.15,
+                 "llama3.2:3b": 2.67, "granite3.2-vision:2b": 2.08}
+
+
+def test_measured_vram_is_the_q8_0_figure_and_routing_is_unchanged(
+        fake_models):
+    """Re-measured with OLLAMA_FLASH_ATTENTION=1 / OLLAMA_KV_CACHE_TYPE=q8_0
+    (2026-09-30). On the reference laptop (nvidia-smi ~5.9 GB free) a 7B
+    still does not fit fully on the GPU; the 3B and the vision model do."""
+    from core import registry, router
+    reg = registry.load()
+    for tag, gb in Q8_0_MEASURED.items():
+        assert reg.get(tag).vram_gb == gb, tag
+    fake_models(list(Q8_0_MEASURED) + ["nomic-embed-text:latest"],
+                vram_free=5.9, ram_free=10)
+    doc = router.route("doc_qa", need_tools=True, log=False)
+    calc = router.route("calculation", need_tools=True, log=False)
+    see = router.route("vision", log=False)
+    assert (doc.model, doc.placement) == ("llama3.2:3b", "gpu")
+    assert calc.model == "qwen2.5-coder:7b" and calc.placement != "gpu"
+    assert (see.model, see.placement) == ("granite3.2-vision:2b", "gpu")

@@ -24,6 +24,12 @@ Two lookups:
 
 Cached answers are offered, never forced: the interface shows the badge and a
 button to re-run against the live corpus.
+
+Every entry belongs to the user (and records the chat) that produced it. A
+lookup only ever sees the asking user's own entries: user B never gets user
+A's answer, even to the identical question. Administrators can see every
+user's entries, but only on the Admin page, and each such view is audited
+(chatstore.view_user_outputs).
 """
 
 from __future__ import annotations
@@ -52,6 +58,16 @@ def _normalise(q: str) -> str:
 
 def _qkey(q: str) -> str:
     return hashlib.sha256(_normalise(q).encode("utf-8")).hexdigest()[:16]
+
+
+def _key(username: str, q: str) -> str:
+    return f"{username}|{_qkey(q)}"
+
+
+def _owned(entries: dict, username: str) -> dict:
+    return {k: e for k, e in entries.items()
+            if e.get("username") == username and
+            k.startswith(f"{username}|")}
 
 
 def index_fingerprint() -> str:
@@ -117,14 +133,18 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 # ---------------------------------------------------------------------------
-def get(question: str, *, allow_similar: bool = True) -> dict | None:
-    """An entry for this question, or None. Adds 'match' and 'age_s'."""
+def get(question: str, *, username: str,
+        allow_similar: bool = True) -> dict | None:
+    """This user's entry for this question, or None. Adds 'match' and
+    'age_s'. Other users' entries are never considered."""
+    if not username:
+        return None
     data = _fresh()
-    entries: dict[str, Any] = data.get("entries", {})
+    entries: dict[str, Any] = _owned(data.get("entries", {}), username)
     if not entries:
         return None
 
-    key = _qkey(question)
+    key = _key(username, question)
     if key in entries:
         e = dict(entries[key])
         e["match"] = "exact"
@@ -155,17 +175,23 @@ def get(question: str, *, allow_similar: bool = True) -> dict | None:
     return None
 
 
-def put(question: str, answer: str, *, citations: list[str] | None = None,
+def put(question: str, answer: str, *, username: str, chat_id: str = "",
+        citations: list[str] | None = None,
         verification: dict | None = None, model: str = "",
         elapsed_s: float = 0.0, trace: list | None = None) -> None:
-    """Store an answer. Only answers whose citations all verified are kept -
-    caching an answer we already know cites something unretrieved would be
-    serving a known-bad result instantly, which is worse than slowly."""
+    """Store an answer for `username` (asked in `chat_id`). Only answers
+    whose citations all verified are kept - caching an answer we already
+    know cites something unretrieved would be serving a known-bad result
+    instantly, which is worse than slowly."""
+    if not username:
+        return
     if verification is not None and not verification.get("ok", True):
         return
     data = _fresh()
     entries = data.setdefault("entries", {})
-    entries[_qkey(question)] = {
+    entries[_key(username, question)] = {
+        "username": username,
+        "chat_id": chat_id,
         "question": question,
         "answer": answer,
         "citations": citations or [],
@@ -183,9 +209,12 @@ def put(question: str, answer: str, *, citations: list[str] | None = None,
     _save(data)
 
 
-def stats() -> dict:
+def stats(username: str | None = None) -> dict:
+    """Counts for one user, or for everyone when username is None."""
     data = _fresh()
     entries = data.get("entries", {})
+    if username is not None:
+        entries = _owned(entries, username)
     return {
         "entries": len(entries),
         "fingerprint": data.get("fingerprint", ""),
@@ -195,7 +224,30 @@ def stats() -> dict:
     }
 
 
+def entries(username: str | None = None) -> list[dict]:
+    """Stored entries (newest first), for one user or all. Callers showing
+    another user's entries go through chatstore.view_user_outputs, which
+    checks the permission and audits the view."""
+    data = _fresh().get("entries", {})
+    if username is not None:
+        data = _owned(data, username)
+    rows = [{k: v for k, v in e.items() if k != "qvec"} for e in data.values()]
+    return sorted(rows, key=lambda e: e.get("ts", 0), reverse=True)
+
+
 def clear() -> int:
+    """Drop every entry. Internal: the index rebuild calls this. From the UI
+    use clear_all(user), which checks the permission."""
     n = len(_fresh().get("entries", {}))
     _save({"fingerprint": index_fingerprint(), "entries": {}})
+    return n
+
+
+def clear_all(user: dict) -> int:
+    """Clear everyone's cached answers. Administrators only (audited)."""
+    from core import audit, rbac
+    rbac.require(user, "corpus.rebuild", detail={"action": "cache.clear_all"})
+    n = clear()
+    audit.log("answer.cache_cleared", {"entries": n},
+              actor=user.get("username", "?"))
     return n
