@@ -1,12 +1,161 @@
 # STATE.md — MIRA repo audit (SIH26117 / MRPL)
 
-_Audited 2026-09-29 at commit `639e27c`. No application code was changed.
-Everything was run from a scratch copy so tracked `data/` files stayed clean.
-Environment: Windows 11, Python 3.14.7, fresh `.venv` from `requirements.txt`,
-Ollama 0.34.4 with `nomic-embed-text` only, Tesseract 5.4.0 (passed via the
-existing `SIH_TESSERACT_CMD` env var).
-**Not yet run: anything that needs `qwen2.5:7b-instruct` or a vision model**
-(the models are being downloaded separately). See §3b._
+_Original audit: 2026-09-29 at commit `639e27c` (sections 1–10 below
+started as that audit and have been updated pass by pass). Last updated
+2026-09-30 after pass 4 (`3eefdbd`) and the GPU/VRAM investigation that
+followed it. **A new session should read "Start here" first, then CLAUDE.md.**_
+
+---
+
+## Start here (state as of 2026-09-30)
+
+### Where the code is
+- Branch `main`. All four passes are committed; the working tree was clean
+  when this was written:
+  - Pass 1: `1bcda68` … `1f6369b`
+  - Pass 2: `20ab93f`
+  - Pass 3 (router): `34f05bf`
+  - Pass 4 (real-model fixes): `3eefdbd`
+- Runtime data is untracked: `data/chats.db`, `data/index/`, `data/logs/`,
+  `data/generated/` and `accounts.db` were removed from the index. Only
+  `data/documents/` (the corpus) and `data/eval/` (golden sets) are tracked.
+- Old bcrypt hashes from the original `accounts.db` still exist in git
+  history (rewrite history if that matters).
+
+### Reference machine (the demo laptop)
+- Windows 11, i5-13450HX (16 threads), 15.7 GB RAM, NVIDIA RTX 3050 Laptop
+  GPU 6 GB (Optimus, with Intel UHD).
+- Python 3.14.7 with a project `.venv`.
+- Tesseract 5.4 at `C:\Program Files\Tesseract-OCR\tesseract.exe`
+  (pass it as `SIH_TESSERACT_CMD`).
+- **RAM is the tight resource**: only 0.5–4 GB was free during testing, so
+  close heavy apps (Docker Desktop, extra browsers and IDEs) before a demo.
+- **Ollama 0.34.4**, running as the tray app. It is configured through
+  **user environment variables** (set 2026-09-30):
+  - `OLLAMA_FLASH_ATTENTION=1`
+  - `OLLAMA_KV_CACHE_TYPE=q8_0`
+
+  The tray app only reads them when it starts. Setting them does NOT
+  restart it: the first attempt left the old server running with flash
+  attention off. **Verify** in `%LOCALAPPDATA%\Ollama\server.log`: the
+  latest `server config` line must show `OLLAMA_FLASH_ATTENTION:true
+  OLLAMA_KV_CACHE_TYPE:q8_0`. If not, quit Ollama from the tray and start
+  it again from the Start menu.
+- **Brave is set to the integrated GPU** (Windows Settings → Display →
+  Graphics). While it ran on the NVIDIA GPU it held ~1 GB of VRAM.
+- Installed models, all registered in `config/models.yaml`:
+  - `llama3.2:3b`
+  - `qwen2.5:7b-instruct` (also installed as the alias `qwen2.5:7b`; the
+    router uses the tag)
+  - `qwen2.5-coder:7b`
+  - `granite3.2-vision:2b`
+  - `nomic-embed-text`
+
+### Measured GPU/VRAM facts (don't re-derive; re-measure only if hardware or Ollama changes)
+Measured on 2026-09-30 with `num_ctx` 8192 (`config.NUM_CTX`), flash
+attention on and a q8_0 KV cache:
+
+| Model | Size | On GPU | Result | Speed |
+|---|---|---|---|---|
+| qwen2.5:7b-instruct | 5.15 GB | 4.20 GB (25/29 layers) | **SPLIT** | ~22 tok/s |
+| qwen2.5-coder:7b | 5.15 GB | 4.20 GB | **SPLIT** | ~21 tok/s |
+| llama3.2:3b | 2.67 GB | 2.67 GB | full | ~61 tok/s |
+| granite3.2-vision:2b | 2.08 GB | 2.08 GB | full | ~73 tok/s |
+
+- A smaller context doesn't help: the 7B still splits at 6144 (5.08 GB) and
+  at 4096 (5.01 GB).
+- Before the q8_0/flash-attention change the sizes were 5.38 / 3.11 /
+  2.39 GB, with the same split/full outcome.
+- **Why no 7B fits:** Ollama's log always reports `free="5.0 GiB"
+  available="4.6 GiB" minimum="457 MiB"`, even when `nvidia-smi` shows
+  ~6.0 GB free. Windows (WDDM) keeps ~1 GiB of this laptop GPU from CUDA,
+  and moving Brave off the GPU did not change that. A 7B needs ≥4.7 GiB.
+- **The router is calibrated to this** by `ROUTER_RESERVE_VRAM_GB = 1.2` on
+  Windows (`SIH_VRAM_RESERVE_GB` overrides). `nvidia-smi` free minus 1.2
+  predicts Ollama's split/full outcome for every model above. **No
+  recalibration was needed after the q8_0 change**: the outcomes are
+  identical.
+- `config/models.yaml` `vram_gb` for the four installed chat/vision models
+  is the **older f16-KV measurement** (5.4 / 5.4 / 3.1 / 2.4). The
+  q8_0-measured figures are 5.15 / 5.15 / 2.67 / 2.08. The difference changes
+  no routing decision; update the registry only if you want it to match the
+  current Ollama config exactly.
+
+### Resulting routing on this laptop
+| Task | Model | Placement |
+|---|---|---|
+| Document Q&A, summarising/drafting, extraction | llama3.2:3b | fully on GPU |
+| Code, calculation | qwen2.5-coder:7b | split, ~20 tok/s, ~10 s cold load |
+| Vision | granite3.2-vision:2b, via `core/vision.py` (OCR + tiles + extraction) | fully on GPU |
+| Embeddings | nomic-embed-text | on the CPU (`EMBED_ON_CPU`) |
+
+This is also the better choice for quality, not just speed. On the same
+live checks the split 7B scored 2/5 at 12–31 s, against the 3B's 3/5 at
+8–10 s. In the scorecard's document Q&A the 7B scored 6/15 and the 3B 5/15,
+at 3× the latency.
+
+### How to verify the current state (in this order)
+- `.venv/Scripts/python -m pytest`: **421 passed** (~2.5 min, no models
+  needed).
+- `.venv/Scripts/python launch.py --check`: preflight (needs
+  `ADMIN_PASSWORD`, 8+ chars).
+- `.venv/Scripts/python scripts/eval_retrieval.py`: **13/15 all-docs,
+  15/15 any-doc, 28/29 facts** (retrieval only).
+- `.venv/Scripts/python scripts/live_check.py`: real models; the last two
+  runs were **7/9** each (details in "Pass 4").
+- `.venv/Scripts/python scripts/eval_router.py`: full scorecard, about 25
+  min. Last run: **routed 15/25**. A copy is in the local (gitignored)
+  `data/scorecards/latest.json`.
+
+### Open issues, most important first
+1. **Document Q&A quality is bound by the 3B model**: 7/15 on the
+   scorecard. The two consistent live failures are model choices:
+   - it reports the handheld 9.4 mm/s instead of the logged 9.6 mm/s for
+     P-2104B in August;
+   - it omits the 0.19 mm misalignment from the root cause.
+2. **Graders are strict substring checks** (`must_contain`), so
+   paraphrases and date formats fail. Answers are now stored in the
+   scorecard JSON for review.
+3. **Vision isn't used when indexing from the UI**
+   (`kb.build_index(allow_vision=False)`), and there's no chat-time image
+   attachment. `core/vision.py` is only used by the scorecard and the live
+   check so far.
+4. **Cross-user leakage:** the answer cache and the "Files produced" list
+   are shared across users (bugs 10–11).
+5. **Roles are cosmetic** beyond admin: operator = employee, and any
+   approved user can approve code/file tools.
+6. **Plant Watch rules other than the limit rule are noisy**: duplicate
+   "91 days overdue", the "expired certification" hit on the INC evidence
+   section, and `blocked_work`'s lead-time parsing.
+7. **Router:** one model per question (no per-step re-routing); the
+   keyword classifier; the LLM tiebreak is untested with a real model;
+   Global-mode answers are untested with a real model.
+8. **Requirement gaps** (see §6):
+   - R3a: no file read/write tool;
+   - R3c: no spreadsheet-into-sandbox tool;
+   - R4b: handwriting;
+   - R6b: code isn't exported as a deliverable;
+   - R6c: calculations aren't shown step by step in the answer.
+
+### Suggested next steps
+- **Improve document Q&A without a bigger GPU:**
+  - try a stronger ≤3 GB tool-capable model as a registry entry and run
+    the scorecard (adding one = one YAML entry + `ollama pull`);
+  - or accept the split 7B for doc Q&A only (it is not better on current
+    evidence);
+  - add a date/paraphrase-tolerant grader so the scorecard reflects answer
+    quality rather than wording.
+- **Vision:**
+  - wire `core/vision.py` into `extract.extract_image` / `build_index` for
+    PNG/JPG and scanned pages that OCR poorly;
+  - try `qwen2.5vl:3b` (3.2 GB, fits the GPU; non-commercial licence) on
+    the scorecard.
+- **Fix bugs 10–11** (per-user answer cache and generated-files list), then
+  give roles real permissions.
+- **Update `config/models.yaml` `vram_gb`** to the q8_0 measurements, noting
+  that they assume `OLLAMA_KV_CACHE_TYPE=q8_0`.
+
+---
 
 ### TL;DR — fix before any demo
 1. ✅ ~~**Windows checkout corrupts the central incident report PDF**~~, fixed in pass 1
@@ -23,7 +172,7 @@ existing `SIH_TESSERACT_CMD` env var).
 
 ## 0. Fix log
 
-### Pass 1 (branch `fix/audit-pass-1`): items 1, 3, 4, 5, 7, 11, 12
+### Pass 1 (committed on `main`, `1bcda68`…`1f6369b`): items 1, 3, 4, 5, 7, 11, 12
 
 | Item | Commit | What changed | Regression tests |
 |---|---|---|---|
@@ -47,12 +196,12 @@ Before pass 1 the same checkout dropped INC-2026-0042 and scored 11/15. Remainin
 
 **Caveats found while fixing**
 - The bcrypt hashes in the old `accounts.db` remain in git history. Rewriting history is your call.
-- `data/chats.db`, the audit log, `data/index/` and `data/generated/` are now matched by `.gitignore` but **still tracked**. They need the same `git rm --cached` treatment (not in pass 1 scope).
-- The committed `data/index/` is still the stale 11-doc build. Rebuild and re-commit it, or stop tracking it and build on first run.
+- ✅ Done after pass 2: `data/chats.db`, the audit log, `data/index/` and `data/generated/` are no longer tracked.
+- ✅ Resolved: the index is no longer tracked. `scripts/demo_reset.py` builds it (13 files, 90 chunks with OCR).
 - `test_app_audits_question_cache_hit_and_source_view` clicks "Open SOP-CDU2-014". The audit event is written, but the page then raises `AttributeError: preview.render` (item 2). The test only asserts the audit event.
 - "Refuse to start" is enforced when the app script runs (first page load). A process-level refusal belongs in the pass-2 launcher (item 6).
 
-### Pass 2 (uncommitted working tree): items 2, 6, 8, 9, 10, 13, 14, 15, 16, 17, 18, 19
+### Pass 2 (committed: `20ab93f`): items 2, 6, 8, 9, 10, 13, 14, 15, 16, 17, 18, 19
 
 | Item | What changed | Regression tests |
 |---|---|---|
@@ -87,7 +236,7 @@ Before pass 1 the same checkout dropped INC-2026-0042 and scored 11/15. Remainin
 git rm -r --cached data/chats.db data/generated data/index data/logs
 ```
 
-### Pass 3 (uncommitted working tree): multi-model router (R2)
+### Pass 3 (committed: `34f05bf`): multi-model router (R2)
 
 | Piece | What it is | Tests |
 |---|---|---|
@@ -107,7 +256,7 @@ git rm -r --cached data/chats.db data/generated data/index data/logs
 - At the time of the check only **1.4 GB RAM was free** (5.7 GB VRAM free), so other running apps are using most of the RAM.
 - The router would therefore mark even a GPU-sized 7B model "memory-tight" right now, because a partial CPU spill has no room.
 
-### Pass 4 (uncommitted working tree): real models, and what broke
+### Pass 4 (committed: `3eefdbd`): real models, and what broke
 
 Installed on the reference laptop: `qwen2.5:7b` (= `qwen2.5:7b-instruct`), `qwen2.5-coder:7b`, `granite3.2-vision:2b`, `llama3.2:3b`, `nomic-embed-text`.
 
@@ -165,11 +314,26 @@ Routing beats every single model. On this GPU the 7B is not better at document Q
 **Test suite: 421 passed** (was 342), ~2.5 min, no models needed.
 **Retrieval eval:** 13/15 · 15/15 · 28/29 (unchanged).
 
+### After pass 4: GPU/VRAM investigation (2026-09-30, no code changes)
+- **Brave:** moved to the integrated GPU.
+- **Ollama settings:** you set `OLLAMA_FLASH_ATTENTION=1` and
+  `OLLAMA_KV_CACHE_TYPE=q8_0` as user environment variables. The first
+  re-measure showed no change, because **Ollama had not actually
+  restarted**: both processes dated from the previous evening and its
+  `server config` line still said flash attention false and no KV type.
+  After restarting the tray app with those variables, the log confirmed
+  both.
+- **Result:** every model shrank by 0.2–0.4 GB, but both 7Bs still split,
+  even at `num_ctx` 4096. Ollama sees only 5.0 GiB free (4.6 GiB usable)
+  whatever `nvidia-smi` shows. Full figures are in "Start here → Measured
+  GPU/VRAM facts".
+- **Therefore:** no router recalibration was needed and the live check
+  wasn't rerun; routing is unchanged.
+
 ### Still open after pass 4
 - **Document Q&A quality is model-bound on this laptop.** The two consistent live failures are llama3.2:3b choices (the handheld 9.4 vs the logged 9.6; omitting 0.19 mm), and doc Q&A is 7/15 in the scorecard. What would lift it:
-  - move Brave (or any browser) off the NVIDIA GPU (it held about 1 GB), so a 7B might fit fully;
-  - `OLLAMA_KV_CACHE_TYPE=q8_0` in the Ollama service environment (it halves the KV cache);
-  - a better 3–4B tool-capable model entry.
+  - ~~move Brave off the NVIDIA GPU~~ and ~~`OLLAMA_KV_CACHE_TYPE=q8_0`~~ were both done on 2026-09-30, and the 7B **still splits** (see "After pass 4: GPU/VRAM investigation");
+  - a better 3–4B tool-capable model entry (the remaining option on this hardware).
 - **The graders are strict substring checks.** `must_contain` misses paraphrases ("2026-08-27" vs "27 August"); answers are now stored in the scorecard for review.
 - **Vision:** granite3.2-vision:2b alone isn't usable for fields on these scans; the OCR+vision pipeline is. Also:
   - `qwen2.5vl:3b` (3.2 GB, fits the GPU, non-commercial licence) is worth a scorecard run;
@@ -315,10 +479,17 @@ flowchart LR
 | Frontend network | ✅ | The browser made zero non-origin requests. The Material Symbols font shows `unloaded`, so icons render as text (`keyboard_double_arrow_left`, `visibility`) because `ui/theme.py` forces the sans font onto icon spans. |
 | Live LLM / vision | not run | see §3b |
 
-### 3b. Live model run: what's done and what's pending
+### 3b. Live model run
 
-| Item | Status |
-|---|---|
+All of this has now been run against real models. See "Pass 4" (live check
+7/9, scorecard routed 15/25) and "Start here → Measured GPU/VRAM facts".
+Everything the original audit listed as pending has been done, with these
+exceptions:
+- Global-mode answers have not been run with a real model.
+- `llm.benchmark` was superseded by the timing in answer captions and the
+  VRAM table.
+
+---|---|
 | Embeddings (`nomic-embed-text`) | ✅ 768-d. The first call took 56 s, measured while a 4.7 GB download was saturating the machine. Re-measure. |
 | Dense + BM25 + tag retrieval | ✅ (eval above) |
 | `qwen2.5:7b-instruct` chat + native tool calling (`llm.supports_native_tools`) | ⏳ **not run.** Model not downloaded yet. |
@@ -384,9 +555,9 @@ subprocesses or other processes. The README states this honestly.
 | R3c | Tool: spreadsheets | `extract.extract_xlsx` (indexing only), `outputs.make_xlsx` | **Partial.** Sheets are flattened to text for RAG. No tool to load a sheet into the sandbox for calculation, so the LLM must copy numbers into `DATA`. | Ask about the vibration log. Generate a workbook. |
 | R3d | Tool: internal doc search | `core/kb.py`, `agent._tool_search_kb` | **Done** | Any chat question. Watch the trace. |
 | R4 | Multimodal ingestion: scanned PDFs | `extract.extract_pdf` (<90 chars/page → pypdfium2 render → Tesseract) | **Done in code, verified.** OCR recovers the handover log's key facts. The committed index still has 0 chunks for it, so rebuild before the demo (after fixing `.gitattributes`). | Set `SIH_TESSERACT_CMD`, Corpus → Rebuild index, then ask "What did the night shift handover log on 27 Aug record about P-2104B?" |
-| R4b | Handwriting | none dedicated | **Missing.** Tesseract is poor on handwriting. The vision model is only used if `allow_vision=True`, which the UI never passes. | none |
-| R4c | Engineering drawings | `extract.extract_image`, `llm.describe_image` | **Partial.** Only OCR on the P&ID PNG (2 tags). The source viewer shows the drawing (pass 2). Vision is disabled in the UI rebuild path and untested. No symbol or tag understanding. | Open PID-CDU2-003 from a search-only answer |
-| R4d | Photos | same as R4c | **Partial.** Only via vision if enabled. There's no chat-time "attach an image" flow. | none |
+| R4b | Handwriting | `core/vision.py` | **Partial at best.** The scanned handover log (printed plus handwritten-style entries) extracts 5/5 fields with OCR + vision, but there's no dedicated handwriting test set or model. | none dedicated |
+| R4c | Engineering drawings | `core/vision.py` (OCR + tiled vision + JSON extraction), `extract.extract_image` | **Partial.** Field extraction from the P&ID: 5/5 fields in the live check and scorecard (granite alone 0/5). But indexing from the UI still uses OCR only (`allow_vision=False`), and there's no symbol understanding. | `python scripts/live_check.py --skip questions,calculation,deliverables` |
+| R4d | Photos | `core/vision.py`, `llm.describe_image` | **Partial.** The pipeline handles any image file, but there's no chat-time "attach an image" flow and no photo test set. | none |
 | R5 | Retrieval grounding on org docs | `core/kb.py`, `core/citecheck.py`, `agent._system_prompt` | **Done** (hybrid + tag boost + mechanical cite check). Caveat: bug 10. | Ask "What is the alert limit for P-2104B vs P-2104A?" |
 | R6 | Real deliverables: DOCX/XLSX/PPTX | `core/outputs.py`, agent tools | **Done**. PDF works as of pass 1; all 5 formats are covered by tests/test_outputs.py. | "Make a 1-page Word report / a briefing deck on P-2104B return to service" |
 | R6b | Working code as a deliverable | `core/sandbox.py` | **Partial.** Code runs and is shown in the approval card, but it is never saved or exported as a `.py` or notebook. | Approval card shows the code |
@@ -435,7 +606,7 @@ subprocesses or other processes. The README states this honestly.
 4. **RBAC is cosmetic.** Operator and employee are identical. Any approved user can approve code execution and file writes. There are no per-role tool limits. (Approvals now record the approving username, as of pass 1.)
 5. **Cross-user data leakage.** Shared answer cache, shared generated-files list, and a single `GENERATED` folder served to everyone.
 6. **Auth hardening.** 6-char minimum user password and no lockout or rate limit. (Login success/failure is audited, and the admin password must be 8+ non-default characters, as of pass 1.)
-7. **Committed state.** `accounts.db` is untracked as of pass 1, but its hashes remain in history. `chats.db`, the audit log, the index and generated files are still tracked (now matched by the active `.gitignore`). An absolute path from the author's machine is also embedded in the historical `.pyc` files.
+7. **Committed state.** Runtime data (accounts, chats, audit log, index, generated files) is no longer tracked. Old `accounts.db` hashes and an absolute path from the original author's machine (in historical `.pyc` files) remain in git history.
 8. **Audit limitations.** The log is writable by the app process. Deletion or truncation is undetectable (acknowledged in the README). There's no signing or anchoring of the head hash. (The 8 KB tail bug is fixed as of pass 1.)
 9. **Prompt injection.** Global-mode sources and corpus text go straight into the prompt. Mitigation is prompt wording only. The approval gate is the real backstop.
 10. **Uploads.** No size limit. Files are written with the client-supplied name into `data/uploads/`, and any uploaded doc goes into the shared KB for all users.
