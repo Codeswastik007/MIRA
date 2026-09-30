@@ -1,17 +1,19 @@
 """DRAFT MOC request from a drawing revision diff (core/moc_draft.py)."""
 
 import json
+import re
 import sys
 
 import pytest
 
-from conftest import ROOT
+from conftest import REPO_DOCUMENTS, ROOT
 
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import config  # noqa: E402
 import make_pid_revisions as mk  # noqa: E402
 from core import moc_draft, revdiff  # noqa: E402
+from docx.oxml.ns import qn  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -45,7 +47,7 @@ def _text(path):
 
 @pytest.fixture
 def draft(change_list):
-    rec = moc_draft.make_moc_draft(change_list, originator="S. Pai")
+    rec = moc_draft.make_moc_draft(change_list)
     doc, text = _text(rec["path"])
     return rec, doc, text
 
@@ -193,3 +195,104 @@ MOC_HW = "Permanent - Engineering / Hardware"
     ("E-2103", "exchanger")])
 def test_element_class(tag, cls):
     assert moc_draft.element_class(tag) == cls
+
+
+# --- review fixes -------------------------------------------------------------
+def _sample_moc_names():
+    """Every person named in the corpus MOC (originator, reviewers,
+    approvers, owners of actions)."""
+    from docx import Document
+    doc = Document(REPO_DOCUMENTS / "MOC-2026-0087_Seal_Upgrade_P-2104.docx")
+    names = set()
+    for t in doc.tables:
+        for row in t.rows:
+            for c in row.cells:
+                names |= set(re.findall(r"\b[A-Z]\. [A-Z][A-Za-z']+", c.text))
+    for p_ in doc.paragraphs:
+        names |= set(re.findall(r"\b[A-Z]\. [A-Z][A-Za-z']+", p_.text))
+    return names
+
+
+def test_originator_defaults_to_highlighted_placeholder(draft):
+    from docx.enum.text import WD_COLOR_INDEX
+    _, doc, text = draft
+    runs = [r for t in doc.tables for row in t.rows for c in row.cells
+            for p_ in c.paragraphs for r in p_.runs
+            if r.text == moc_draft.ORIGINATOR_PLACEHOLDER]
+    assert len(runs) == 2              # header table + "Prepared by" row
+    assert all(r.font.highlight_color == WD_COLOR_INDEX.YELLOW for r in runs)
+    names = _sample_moc_names()
+    assert {"S. Pai", "N. Bhat", "A. Fernandes"} <= names
+    assert not [n for n in names if n in text]
+
+
+def test_originator_comes_from_the_parameter(change_list):
+    rec = moc_draft.make_moc_draft(change_list, originator="Test Engineer")
+    doc, text = _text(rec["path"])
+    assert text.count("Test Engineer") == 2
+    assert moc_draft.ORIGINATOR_PLACEHOLDER not in text
+
+
+def test_no_strike_formatting_anywhere(draft):
+    """The running header ("DRAFT - NOT APPROVED") must never render struck
+    through: no strike in any part, the header rule is a bottom border, and
+    the body starts well below the header."""
+    import zipfile
+    from docx.shared import Inches
+    rec, doc, _ = draft
+    with zipfile.ZipFile(rec["path"]) as z:
+        for name in z.namelist():
+            if name.endswith(".xml"):
+                xml = z.read(name).decode("utf-8")
+                assert "<w:strike" not in xml.replace('<w:strike w:val="0"/>',
+                                                      "") and \
+                    "<w:dstrike" not in xml, name
+    for sec in doc.sections:
+        hp = sec.header.paragraphs[0]
+        assert "DRAFT - NOT APPROVED" in hp.text
+        assert all(not r.font.strike for r in hp.runs)
+        assert hp._p.pPr.find(qn("w:pBdr")).find(qn("w:bottom")) is not None
+        assert sec.top_margin - sec.header_distance >= Inches(0.5)
+
+
+def test_table_rows_never_split_across_pages(draft):
+    _, doc, _ = draft
+    for t in doc.tables:
+        for row in t.rows:
+            assert row._tr.trPr.find(qn("w:cantSplit")) is not None
+    summary = next(t for t in doc.tables if t.rows[0].cells[0].text == "No."
+                   and t.rows[0].cells[1].text == "Redline")
+    assert summary.rows[0]._tr.trPr.find(qn("w:tblHeader")) is not None
+
+
+def _thumbnails(doc):
+    """Images in the change summary table, in change order."""
+    import io
+    import numpy as np
+    from PIL import Image
+    summary = next(t for t in doc.tables if len(t.columns) > 1
+                   and t.rows[0].cells[1].text == "Redline")
+    out = []
+    for row in summary.rows[1:]:
+        blip = row.cells[1]._tc.xpath(".//a:blip")[0]
+        part = doc.part.related_parts[blip.get(qn("r:embed"))]
+        out.append(np.asarray(Image.open(io.BytesIO(part.blob))
+                              .convert("RGB")))
+    return out
+
+
+def test_modified_thumbnail_shows_rev_b_not_both(draft, change_list):
+    import numpy as np
+    _, doc, _ = draft
+    thumbs = _thumbnails(doc)
+    assert len(thumbs) == len(change_list["changes"])
+
+    def near(img, colour, tol=40):
+        return int((np.abs(img.astype(int) - colour).sum(axis=2) < tol).sum())
+
+    for ch, img in zip(change_list["changes"], thumbs):
+        if ch["type"] == "modified":
+            assert near(img, revdiff.COLOURS["removed"]) == 0
+            assert near(img, revdiff.COLOURS["modified"]) > 50
+            # Thumbnail is wide enough to carry the "was ..." label.
+            assert img.shape[1] > img.shape[0]

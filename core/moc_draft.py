@@ -47,6 +47,9 @@ DRAFT_BANNER = ("DRAFT FOR HUMAN REVIEW - NOT AN APPROVED MOC. Generated "
                 "Every entry must be checked by the originator and the "
                 "reviewers before this request is registered.")
 PLACEHOLDER = "[TO BE COMPLETED BY {who}: {what}]"
+# Shown (highlighted) until the integration passes the signed-in user's
+# display name. Never filled from the sample MOC or any other document.
+ORIGINATOR_PLACEHOLDER = "[Originator]"
 DETERMINISTIC_MODEL = "none (deterministic drawing comparison and rules)"
 
 element_class = revdiff.element_class
@@ -359,6 +362,20 @@ def impact_prompts(change_list: dict) -> list[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 # The document
 # ---------------------------------------------------------------------------
+def _keep_rows_whole(table, header_rows: int = 0) -> None:
+    """No row breaks across a page (a split row put a thumbnail and a
+    border line at the top of the next page, under the running header),
+    and header rows repeat on every page the table continues onto."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    for i, row in enumerate(table.rows):
+        trPr = row._tr.get_or_add_trPr()
+        for tag in ["w:cantSplit"] + (["w:tblHeader"] if i < header_rows
+                                      else []):
+            if trPr.find(qn(tag)) is None:
+                trPr.append(OxmlElement(tag))
+
+
 def _thumb(overlay_png: str | None, bbox) -> bytes | None:
     if not overlay_png or not Path(overlay_png).exists():
         return None
@@ -370,10 +387,14 @@ def make_moc_draft(change_list: dict, *, unit: str = "CDU-2",
                    classify_llm: Callable[[str], str] | None = None,
                    clause_search: Callable[[str, int], list[dict]] | None
                    = None, model: str | None = None,
-                   extra_citations: Iterable[str] | None = None) -> dict:
+                   extra_citations: Iterable[str] | None = None,
+                   name_suffix: str = "") -> dict:
     """Write the DRAFT MOC request DOCX for a revdiff change list. Returns
     the same record shape as core.outputs (ok, path, filename, provenance...),
-    and logs output.generated through outputs._finish."""
+    and logs output.generated through outputs._finish.
+
+    `originator` is the signed-in user's display name (the caller passes
+    it); without it the form shows a highlighted "[Originator]"."""
     from docx import Document
     from docx.enum.table import WD_TABLE_ALIGNMENT
     from docx.enum.text import WD_COLOR_INDEX
@@ -413,14 +434,30 @@ def make_moc_draft(change_list: dict, *, unit: str = "CDU-2",
 
     doc = Document()
     for s in doc.sections:
-        s.top_margin = s.bottom_margin = Inches(0.8)
+        # A clear gap between the running header and the body, so nothing
+        # from the body (a continued table's top border) can cross it.
+        s.header_distance = Inches(0.4)
+        s.top_margin = Inches(1.0)
+        s.bottom_margin = Inches(0.8)
         s.left_margin = s.right_margin = Inches(0.85)
         hp = s.header.paragraphs[0]
+        hp.paragraph_format.space_after = Pt(6)
         hr = hp.add_run(f"DRAFT - NOT APPROVED  |  MOC request from drawing "
                         f"revision {dwg} Rev {rev_a} -> Rev {rev_b}")
         hr.font.size = Pt(8)
         hr.font.bold = True
+        hr.font.strike = False
         hr.font.color.rgb = red
+        # The header's own rule sits BELOW the text.
+        pPr = hp._p.get_or_add_pPr()
+        bdr = OxmlElement("w:pBdr")
+        bottom = OxmlElement("w:bottom")
+        bottom.set(qn("w:val"), "single")
+        bottom.set(qn("w:sz"), "6")
+        bottom.set(qn("w:space"), "4")
+        bottom.set(qn("w:color"), "B01E1E")
+        bdr.append(bottom)
+        pPr.append(bdr)
     base = doc.styles["Normal"]
     base.font.name = "Calibri"
     base.font.size = Pt(10)
@@ -465,6 +502,7 @@ def make_moc_draft(change_list: dict, *, unit: str = "CDU-2",
             for row in t.rows:
                 for i, w in enumerate(widths):
                     row.cells[i].width = Inches(w)
+        _keep_rows_whole(t, header_rows=1)
         return t
 
     # Banner.
@@ -498,7 +536,8 @@ def make_moc_draft(change_list: dict, *, unit: str = "CDU-2",
         ("Change type", category["category"], "Risk rank",
          "To be assessed"),
         ("Unit", unit, "Equipment / tags", ", ".join(all_tags) or "-"),
-        ("Originator", originator or "TBA", "Current status",
+        ("Originator", originator or ORIGINATOR_PLACEHOLDER,
+         "Current status",
          "DRAFT - not submitted"),
         ("Target completion", "TBA", "Arising from",
          f"Drawing revision {dwg} Rev {rev_a} -> Rev {rev_b}"),
@@ -541,7 +580,7 @@ def make_moc_draft(change_list: dict, *, unit: str = "CDU-2",
     for ch in changes:
         cells = t.add_row().cells
         cells[0].paragraphs[0].add_run(str(ch["id"])).font.size = Pt(9)
-        png = _thumb(overlay, ch["bbox_px"])
+        png = _thumb(overlay, ch.get("overlay_bbox_px") or ch["bbox_px"])
         if png:
             cells[1].paragraphs[0].add_run().add_picture(
                 io.BytesIO(png), width=Inches(2.0))
@@ -558,6 +597,7 @@ def make_moc_draft(change_list: dict, *, unit: str = "CDU-2",
     for row in t.rows:
         for i, w in enumerate([0.4, 2.2, 2.3, 0.8, 1.3]):
             row.cells[i].width = Inches(w)
+    _keep_rows_whole(t, header_rows=1)
     for w in change_list.get("warnings", []):
         wp = doc.add_paragraph()
         wr = wp.add_run("Comparison warning: " + w)
@@ -642,7 +682,8 @@ def make_moc_draft(change_list: dict, *, unit: str = "CDU-2",
     # 10. Approval route.
     heading("10. Approval route")
     table(["Stage", "Name", "Signature", "Date", "Status"],
-          [("Prepared by (Originator)", originator or "", "", "", "Pending"),
+          [("Prepared by (Originator)", originator or ORIGINATOR_PLACEHOLDER,
+            "", "", "Pending"),
            ("Reviewed by - Process", "", "", "", "Pending"),
            ("Reviewed by - Safety (HAZOP screening)", "", "", "", "Pending"),
            ("Approved by", "", "", "", "Pending")],
@@ -689,7 +730,20 @@ def make_moc_draft(change_list: dict, *, unit: str = "CDU-2",
     fr.font.color.rgb = grey
 
     title = f"MOC DRAFT {dwg} Rev {rev_a}-{rev_b}"
-    path = outputs._outpath("moc_draft", f"{dwg}_Rev{rev_a}-{rev_b}", "docx")
+    # Every table keeps its rows whole (the banner and the header table
+    # included); any "[Originator]" cell is highlighted as a placeholder.
+    for tb_ in doc.tables:
+        _keep_rows_whole(tb_)
+        for row in tb_.rows:
+            for cell in row.cells:
+                for par in cell.paragraphs:
+                    for run in par.runs:
+                        if run.text == ORIGINATOR_PLACEHOLDER:
+                            run.font.highlight_color = WD_COLOR_INDEX.YELLOW
+                            run.font.italic = True
+
+    path = outputs._outpath("moc_draft",
+                            f"{dwg}_Rev{rev_a}-{rev_b}{name_suffix}", "docx")
     doc.save(str(path))
     return outputs._finish(path, "docx", title, prov, moc={
         "draft": True, "drawing_no": dwg, "revisions": [rev_a, rev_b],

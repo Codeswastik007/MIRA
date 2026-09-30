@@ -131,10 +131,66 @@ def test_title_block_is_revision_metadata_not_a_change(results, samples,
     res = results[pair]
     tb = res["title_block"]
     assert tb["changed"] is True
-    assert tb["rev_a"] == {"drawing_no": "PID-CDU2-007", "revision": "A"}
-    assert tb["rev_b"] == {"drawing_no": "PID-CDU2-007", "revision": "B"}
+    assert tb["rev_a"] == {"drawing_no": "PID-CDU2-007", "revision": "A",
+                           "date": "2026-05-14",
+                           "status": "ISSUED FOR CONSTRUCTION"}
+    assert tb["rev_b"] == {"drawing_no": "PID-CDU2-007", "revision": "B",
+                           "date": "2026-09-22",
+                           "status": "REVISED - SEE MOC"}
+    assert tb["legend"] == [
+        "TITLE BLOCK  PID-CDU2-007", "REV A \u2192 B",
+        "DATE 2026-05-14 \u2192 2026-09-22",
+        "STATUS ISSUED FOR CONSTRUCTION \u2192 REVISED - SEE MOC"]
     title_top_mm = samples["truth"]["title_block_mm"][1]
     assert all(c["bbox_mm"][3] < title_top_mm for c in res["changes"])
+
+
+def _overlay(res):
+    from PIL import Image
+    return np.asarray(Image.open(res["outputs"]["overlay_png"])
+                      .convert("RGB"))
+
+
+def _has(pixels, colour):
+    return bool((pixels.reshape(-1, 3) == colour).all(axis=1).any())
+
+
+@pytest.mark.parametrize("pair", PAIRS)
+def test_overlay_masks_the_title_block(results, pair):
+    """Old and new title-block text are never drawn on top of each other:
+    the block is blank inside a blue outline, and the values are in the
+    legend box instead."""
+    res = results[pair]
+    img = _overlay(res)
+    x0, y0, x1, y1 = res["title_block"]["bbox_px"]
+    inner = img[y0 + 12:y1 - 12, x0 + 12:x1 - 12]
+    for colour in ("added", "removed", "modified"):
+        assert not _has(inner, revdiff.COLOURS[colour]), colour
+    # No drawing ink left inside (only the blue "masked" note).
+    grey = (175, 180, 188)
+    assert not _has(inner, grey)
+    edge = img[y0:y0 + 12, x0:x1]
+    assert _has(edge, revdiff.COLOURS["title_block"])
+
+
+@pytest.mark.parametrize("pair", [
+    "pdf", pytest.param("scan", marks=needs_ocr)])
+def test_modified_tag_shows_rev_b_with_was_label(results, pair):
+    """A renamed tag is drawn as Rev B only (no red old digits under the
+    new ones), labelled with what it was."""
+    res = results[pair]
+    img = _overlay(res)
+    [ch] = [c for c in res["changes"] if c["type"] == "modified"]
+    assert ch["overlay_label"] == "was FIC-2105"
+    x0, y0, x1, y1 = ch["overlay_bbox_px"]
+    region = img[y0:y1, x0:x1]
+    assert not _has(region, revdiff.COLOURS["removed"])
+    assert _has(region, revdiff.COLOURS["modified"])
+    # The label sits beside the change box, inside the thumbnail extent.
+    bx0, by0, bx1, by1 = ch["bbox_px"]
+    assert x1 > bx1 + 100
+    others = [c for c in res["changes"] if c["type"] != "modified"]
+    assert all(c["overlay_label"] is None for c in others)
 
 
 def test_summaries_name_the_items(results):
@@ -152,14 +208,14 @@ def test_writes_json_and_redlined_overlay(results):
     out = res["outputs"]
     assert json.loads(open(out["json"], encoding="utf-8").read())["changes"] \
         == res["changes"]
+    assert all(Path(v).exists() for v in out.values())
     with open(out["overlay_pdf"], "rb") as fh:
         assert fh.read(5) == b"%PDF-"
     img = np.asarray(Image.open(out["overlay_png"]).convert("RGB"))
     for ch in res["changes"]:
         x0, y0, x1, y1 = ch["bbox_px"]
         roi = img[y0:y1, x0:x1].reshape(-1, 3)
-        colour = revdiff.COLOURS["added" if ch["type"] == "added"
-                                 else "removed"]
+        colour = revdiff.COLOURS[ch["type"]]
         assert (roi == colour).all(axis=1).any(), ch["summary"]
 
 
@@ -247,3 +303,23 @@ def test_merge_boxes():
     assert revdiff.merge_boxes(boxes, 6) == [(0, 0, 25, 10),
                                              (200, 200, 210, 210)]
     assert len(revdiff.merge_boxes(boxes, 4)) == 3
+
+
+def test_output_names_take_a_suffix(samples, tmp_path, audit_file):
+    res = revdiff.compare(samples["rev_a_pdf"], samples["rev_b_pdf"],
+                          out_dir=tmp_path / "o", name_suffix="_scan")
+    assert Path(res["outputs"]["json"]).name.endswith("_scan.json")
+    assert Path(res["outputs"]["overlay_png"]).name.endswith(
+        "_scan_overlay.png")
+
+
+def test_read_title_block_fields():
+    text = ("DRAWING No. PID-CDU2-007\nREV B\nSCALE NTS\n"
+            "DATE 2026-09-22\nSTATUS REVISED - SEE MOC")
+    assert revdiff.read_title_block(text) == {
+        "drawing_no": "PID-CDU2-007", "revision": "B",
+        "date": "2026-09-22", "status": "REVISED - SEE MOC"}
+    same = {"drawing_no": "X-1", "revision": "A", "date": None,
+            "status": "IFC"}
+    assert revdiff.title_block_legend(same, same) == [
+        "TITLE BLOCK  X-1", "REV A", "DATE ?", "STATUS IFC"]

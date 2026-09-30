@@ -166,18 +166,36 @@ def _union(a, b):
 
 
 def _lines(words: list[Word]) -> list[list[Word]]:
-    """Group words into text lines (same baseline, small gaps)."""
-    out: list[list[Word]] = []
-    for w in sorted(words, key=lambda w: (w.cy, w.box[0])):
-        for line in out:
-            last = line[-1]
-            same_row = abs(w.cy - last.cy) < 0.5 * max(w.h, last.h, 1)
-            near = 0 <= w.box[0] - last.box[2] < 1.6 * max(w.h, last.h, 1)
-            if same_row and near:
-                line.append(w)
+    """Group words into text lines: rows first (overlapping vertical
+    extent), then left to right, split where the gap is wider than a
+    couple of characters. Rows are found before ordering by x because a
+    hyphen or a round letter has a slightly different centre from its
+    neighbours."""
+    rows: list[list[Word]] = []
+    for w in sorted(words, key=lambda w: w.cy):
+        for row in rows:
+            top = min(v.box[1] for v in row)
+            bottom = max(v.box[3] for v in row)
+            if top - 0.2 * w.h <= w.cy <= bottom + 0.2 * w.h and \
+                    abs(w.cy - (top + bottom) / 2) < 0.5 * max(w.h,
+                                                               bottom - top, 1):
+                row.append(w)
                 break
         else:
-            out.append([w])
+            rows.append([w])
+    out: list[list[Word]] = []
+    for row in rows:
+        row.sort(key=lambda w: w.box[0])
+        line = [row[0]]
+        for w in row[1:]:
+            last = line[-1]
+            h = max(w.h, last.h, 1)
+            if -0.3 * h <= w.box[0] - last.box[2] < 1.6 * h:
+                line.append(w)
+            else:
+                out.append(line)
+                line = [w]
+        out.append(line)
     return out
 
 
@@ -555,11 +573,39 @@ _DWG_RE = re.compile(r"DRAWING\s*N[O0o]\.?\s*:?\s*([A-Z0-9][A-Z0-9\-/]{3,})",
 _REV_RE = re.compile(r"\bREV(?:ISION)?\.?\s*:?\s*([A-Z0-9]{1,3})\b", re.I)
 
 
+_DATE_RE = re.compile(r"\bDATE\s*:?\s*(\d{4}-\d{2}-\d{2}|"
+                      r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", re.I)
+_STATUS_RE = re.compile(r"\bSTATUS\s*:?\s*([^\n]+)", re.I)
+
+
 def read_title_block(text: str) -> dict:
-    dwg = _DWG_RE.search(text or "")
-    rev = _REV_RE.search(text or "")
+    """Drawing number, revision, date and status from title-block text
+    (one text line per line: the status runs to the end of its line)."""
+    text = text or ""
+    dwg = _DWG_RE.search(text)
+    rev = _REV_RE.search(text)
+    day = _DATE_RE.search(text)
+    status = _STATUS_RE.search(text)
     return {"drawing_no": dwg.group(1).upper() if dwg else None,
-            "revision": rev.group(1).upper() if rev else None}
+            "revision": rev.group(1).upper() if rev else None,
+            "date": day.group(1) if day else None,
+            "status": re.sub(r"\s+", " ", status.group(1)).strip().upper()
+            if status else None}
+
+
+def _as_lines(words: list[Word]) -> str:
+    return "\n".join(" ".join(w.text for w in line)
+                     for line in _lines(words))
+
+
+def title_block_legend(rev_a: dict, rev_b: dict) -> list[str]:
+    """The overlay's title-block box: old -> new for each field read."""
+    def pair(key):
+        a, b = rev_a.get(key) or "?", rev_b.get(key) or "?"
+        return a if a == b else f"{a} → {b}"
+    dwg = rev_a.get("drawing_no") or rev_b.get("drawing_no") or "?"
+    return [f"TITLE BLOCK  {dwg}", f"REV {pair('revision')}",
+            f"DATE {pair('date')}", f"STATUS {pair('status')}"]
 
 
 # ---------------------------------------------------------------------------
@@ -808,57 +854,126 @@ def _font(size: int):
     return ImageFont.load_default(size=size)
 
 
+def _was_label(ch: dict) -> str:
+    """What a modified callout says the item used to be."""
+    olds = [old for old, _ in ch.get("renamed", [])] + \
+        list(ch.get("tags_removed", []))
+    return ("was " + ", ".join(olds)) if olds else "modified (Rev B shown)"
+
+
 def render_overlay(ink_a, ink_b, added, removed, changes, title_box,
-                   header: str, footer: list[str]):
+                   header: str, footer: list[str],
+                   title_legend: list[str] | None = None):
     """Redline: unchanged ink grey, removed red, added green, a numbered
-    callout per change, and a band under the sheet with the legend and the
-    provenance lines."""
+    callout per change, and a band under the sheet with the legend, the
+    title-block changes and the provenance lines.
+
+    Two places never show old and new ink on top of each other:
+      * a modified change shows the Rev B render (new ink orange) with a
+        "was FIC-2105" label beside it;
+      * the title block is masked and outlined; its old -> new values are
+        printed in a box in the band under it instead.
+    Each change gets overlay_label and overlay_bbox_px (box + callout +
+    label), which the MOC draft uses to crop its thumbnails."""
     from PIL import Image, ImageDraw
     h, w = ink_a.shape
-    band = max(150, h // 16)
+    band = max(260, h // 9)
     img = np.full((h + band, w, 3), 255, np.uint8)
-    img[:h][ink_a | ink_b] = (175, 180, 188)
-    img[:h][removed] = COLOURS["removed"]
-    img[:h][added] = COLOURS["added"]
+    view = img[:h]
+    view[ink_a | ink_b] = (175, 180, 188)
+    view[removed] = COLOURS["removed"]
+    view[added] = COLOURS["added"]
+    r = max(22, w // 130)
+    pad = r // 2
+    for ch in changes:
+        if ch["type"] != "modified":
+            continue
+        x0, y0, x1, y1 = _clip((ch["bbox_px"][0] - pad,
+                                ch["bbox_px"][1] - pad,
+                                ch["bbox_px"][2] + pad,
+                                ch["bbox_px"][3] + pad), (h, w))
+        sub = view[y0:y1, x0:x1]
+        sub[:] = 255
+        sub[ink_b[y0:y1, x0:x1]] = (110, 115, 125)
+        sub[added[y0:y1, x0:x1]] = COLOURS["modified"]
+    if title_box:
+        x0, y0, x1, y1 = title_box
+        m = max(4, w // 600)      # the block's own rules go too
+        view[max(0, y0 - m):y1 + m, max(0, x0 - m):x1 + m] = 255
     im = Image.fromarray(img)
     d = ImageDraw.Draw(im)
     lw = max(3, w // 900)
     f_num, f_txt = _font(max(22, w // 110)), _font(max(18, w // 170))
-    r = max(22, w // 130)
     for ch in changes:
         x0, y0, x1, y1 = ch["bbox_px"]
-        pad = r // 2
         col = COLOURS[ch["type"]]
-        d.rectangle([x0 - pad, y0 - pad, x1 + pad, y1 + pad], outline=col,
-                    width=lw)
+        box = [x0 - pad, y0 - pad, x1 + pad, y1 + pad]
+        d.rectangle(box, outline=col, width=lw)
         # Callout just outside the top-left corner, so it hides nothing.
-        cx, cy = max(r, x0 - pad - r), max(r, y0 - pad - r)
-        d.line([cx, cy, x0 - pad, y0 - pad], fill=col, width=lw)
+        cx, cy = max(r, box[0] - r), max(r, box[1] - r)
+        d.line([cx, cy, box[0], box[1]], fill=col, width=lw)
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=col,
                   outline=(255, 255, 255), width=2)
         d.text((cx, cy), str(ch["id"]), fill=(255, 255, 255), font=f_num,
                anchor="mm")
+        extent = [cx - r, cy - r, box[2], box[3]]
+        ch["overlay_label"] = None
+        if ch["type"] == "modified":
+            label = _was_label(ch)
+            tw = d.textlength(label, font=f_txt)
+            lx = box[2] + r // 2
+            if lx + tw + 12 > w:                      # no room: left side
+                lx = box[0] - r // 2 - tw - 12
+            ly = (box[1] + box[3]) // 2
+            lb = [lx - 8, ly - r // 2 - 6, lx + tw + 8, ly + r // 2 + 6]
+            d.rectangle(lb, fill=(255, 255, 255), outline=col, width=2)
+            d.text((lx, ly), label, fill=col, font=f_txt, anchor="lm")
+            ch["overlay_label"] = label
+            extent = [min(extent[0], lb[0]), min(extent[1], lb[1]),
+                      max(extent[2], lb[2]), max(extent[3], lb[3])]
+        ch["overlay_bbox_px"] = [int(max(0, extent[0])),
+                                 int(max(0, extent[1])),
+                                 int(min(w, extent[2])),
+                                 int(min(h, extent[3]))]
     if title_box:
         x0, y0, x1, y1 = title_box
         d.rectangle([x0 + lw, y0 + lw, x1 - lw, y1 - lw],
-                    outline=COLOURS["title_block"], width=max(2, lw - 1))
-    # Band: provenance lines on the left, legend on the right.
+                    outline=COLOURS["title_block"], width=lw)
+        d.text(((x0 + x1) // 2, (y0 + y1) // 2),
+               "Title block masked: revision data in the box below",
+               fill=COLOURS["title_block"], font=f_txt, anchor="mm")
+
+    # Band. Top: header and colour legend (left), the title-block box
+    # (right, under the title block). Bottom: provenance, full width.
     d.rectangle([0, h, w, h + band], fill=(240, 242, 245))
-    step = (band - 20) // 4
-    d.text((20, h + 10), header, fill=(20, 20, 20), font=f_num)
-    for i, line in enumerate(footer[:3], 1):
-        d.text((20, h + 10 + i * step), line, fill=(40, 40, 40), font=f_txt)
+    line = max(34, w // 120)
+    d.text((20, h + 14), header, fill=(20, 20, 20), font=f_num)
     items = [("added", "Added in the new revision"),
              ("removed", "Removed from the old revision"),
-             ("modified", "Modified"),
+             ("modified", "Modified (new revision shown)"),
              ("title_block", "Title block (revision data, not a change)")]
-    lx = w - w // 4
     for i, (k, label) in enumerate(items):
-        yy = h + 10 + i * step
-        d.rectangle([lx, yy + 4, lx + step // 2, yy + step // 2 + 4],
+        lx = 20 + (i % 2) * (w // 5)
+        yy = h + 14 + line + 8 + (i // 2) * line
+        d.rectangle([lx, yy + 4, lx + line // 2, yy + line // 2 + 4],
                     fill=COLOURS[k])
-        d.text((lx + step // 2 + 15, yy), label, fill=(20, 20, 20),
+        d.text((lx + line // 2 + 14, yy), label, fill=(20, 20, 20),
                font=f_txt)
+    if title_legend:
+        bw = int(max(d.textlength(t, font=f_txt) for t in title_legend)) + 40
+        bx1 = (title_box[2] if title_box else w) - 10
+        bx0 = max(w // 2, bx1 - bw)
+        by0 = h + 10
+        d.rectangle([bx0, by0, bx1, by0 + 20 + line * len(title_legend)],
+                    fill=(255, 255, 255), outline=COLOURS["title_block"],
+                    width=lw)
+        for i, t in enumerate(title_legend):
+            d.text((bx0 + 20, by0 + 10 + i * line), t,
+                   fill=COLOURS["title_block"] if i == 0 else (20, 20, 20),
+                   font=f_txt)
+    fy = h + band - 10 - 3 * line
+    for i, text in enumerate(footer[:3]):
+        d.text((20, fy + i * line), text, fill=(40, 40, 40), font=f_txt)
     return im
 
 
@@ -888,16 +1003,17 @@ def _clip(box, shape):
 def compare(rev_a: str | Path, rev_b: str | Path, *, page_a: int = 1,
             page_b: int = 1, out_dir: str | Path | None = None,
             use_text_layer: bool = True, allow_different_drawing: bool =
-            False, actor: str = "revdiff") -> dict:
+            False, name_suffix: str = "", actor: str = "revdiff") -> dict:
     """Compare two revisions of one drawing. Returns the change list (also
     written to JSON next to the overlay PNG/PDF), or {"ok": False,
-    "refused": True, "reason": ...} when the comparison can't be trusted."""
+    "refused": True, "reason": ...} when the comparison can't be trusted.
+    `name_suffix` (e.g. "_scan") is appended to the output file names."""
     from core import audit
     t0 = datetime.now()
     try:
         res = _compare(Path(rev_a), Path(rev_b), page_a, page_b,
                        Path(out_dir) if out_dir else _outdir(),
-                       use_text_layer, allow_different_drawing)
+                       use_text_layer, allow_different_drawing, name_suffix)
     except RevDiffError as e:
         audit.log("revdiff.refused", {
             "rev_a": Path(rev_a).name, "rev_b": Path(rev_b).name,
@@ -925,7 +1041,8 @@ def compare(rev_a: str | Path, rev_b: str | Path, *, page_a: int = 1,
 
 
 def _compare(pa: Path, pb: Path, page_a: int, page_b: int, out: Path,
-             use_text_layer: bool, allow_different_drawing: bool) -> dict:
+             use_text_layer: bool, allow_different_drawing: bool,
+             name_suffix: str = "") -> dict:
     out.mkdir(parents=True, exist_ok=True)
     a = load(pa, page_a)
     b = load(pb, page_b)
@@ -947,11 +1064,12 @@ def _compare(pa: Path, pb: Path, page_a: int, page_b: int, out: Path,
     src_a = TextSource(a, a.gray, None, use_text_layer, dpi)
     src_b = TextSource(b, gray_b, H, use_text_layer, dpi)
     tb = {"bbox_px": list(title) if title else None}
-    info_a = info_b = {"drawing_no": None, "revision": None}
+    info_a = info_b = {"drawing_no": None, "revision": None, "date": None,
+                       "status": None}
     if title:
-        info_a = read_title_block(" ".join(w.text for w in src_a.words(title)))
-        info_b = read_title_block(" ".join(w.text for w in src_b.words(title)))
-    if (info_a["drawing_no"] and info_b["drawing_no"]
+        info_a = read_title_block(_as_lines(src_a.words(title)))
+        info_b = read_title_block(_as_lines(src_b.words(title)))
+    if (info_a.get("drawing_no") and info_b.get("drawing_no")
             and info_a["drawing_no"] != info_b["drawing_no"]
             and not allow_different_drawing):
         raise RevDiffError(
@@ -1072,11 +1190,12 @@ def _compare(pa: Path, pb: Path, page_a: int, page_b: int, out: Path,
 
     if title:
         tb.update({"changed": title_changed,
-                   "rev_a": info_a, "rev_b": info_b})
+                   "rev_a": info_a, "rev_b": info_b,
+                   "legend": title_block_legend(info_a, info_b)})
 
     stem = (f"revdiff_{(info_a['drawing_no'] or pa.stem)}_"
             f"{info_a['revision'] or 'A'}-{info_b['revision'] or 'B'}_"
-            f"{datetime.now():%Y%m%d_%H%M%S}")
+            f"{datetime.now():%Y%m%d_%H%M%S}{name_suffix}")
     stem = re.sub(r"[^A-Za-z0-9_\-]+", "_", stem)
     outputs = {"json": str(out / f"{stem}.json"),
                "overlay_png": str(out / f"{stem}_overlay.png"),
@@ -1097,7 +1216,7 @@ def _compare(pa: Path, pb: Path, page_a: int, page_b: int, out: Path,
         "every callout against both revisions.",
     ]
     im = render_overlay(ink_a, ink_b, added, removed, changes, title, header,
-                        footer)
+                        footer, tb.get("legend"))
     im.save(outputs["overlay_png"], dpi=(dpi, dpi), optimize=True)
     im.save(outputs["overlay_pdf"], "PDF", resolution=dpi)
 
