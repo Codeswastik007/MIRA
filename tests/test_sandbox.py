@@ -164,3 +164,18 @@ def test_guard_policy(hook, event, args_fn, allowed):
     else:
         with pytest.raises(sandbox_guard.SandboxViolation):
             fn(event, args)
+
+
+def test_datetime_strptime_works():
+    # Regression: C code imports _strptime on the model's behalf and the
+    # runtime import hook refused it (found by the live scorecard).
+    r = _run("from datetime import datetime\n"
+             "d = datetime.strptime('2026-09-29', '%Y-%m-%d') - "
+             "datetime.strptime('2026-06-30', '%Y-%m-%d')\n"
+             "result = d.days")
+    assert r["ok"] and r["result"] == 91, r["error"]
+
+
+def test_implicit_helpers_still_refused_as_statements():
+    r = _run("import calendar\nresult = 1")
+    assert not r["ok"] and r["rejected_because"]

@@ -125,12 +125,16 @@ def fake_models(monkeypatch):
         fake_models(["qwen2.5:7b-instruct"], vram_free=5.9, ram_free=10)
 
     Patches llm.health / ping_model, router's Ollama state and
-    hardware.detect / headroom, so nothing touches a real model or GPU."""
+    hardware.detect / headroom, so nothing touches a real model or GPU.
+    caps: {installed name: Ollama capability list} to fake what Ollama
+    reports (e.g. ["completion", "tools"]); omitted = registry only.
+    Resident entries are (name, vram_gb, size_gb)."""
+    import config
     from core import hardware, llm, router
 
     def apply(installed=(), *, resident=(), ram_total=16.0, ram_free=10.0,
               gpu=True, vram_total=6.0, vram_free=5.9, reachable=True,
-              ping_ok=True):
+              ping_ok=True, caps=None):
         vram_total = vram_total if gpu else 0.0
         hw = hardware.Hardware(
             ram_total_gb=ram_total, cpu_threads=8,
@@ -144,7 +148,8 @@ def fake_models(monkeypatch):
                   "resident": res if reachable else [],
                   "version": "test", "vram_in_use_gb": 0,
                   "model_details": [{"name": n, "size_gb": 1.0,
-                                     "digest": f"sha256:{i:064d}"}
+                                     "digest": f"sha256:{i:064d}",
+                                     "capabilities": (caps or {}).get(n)}
                                     for i, n in enumerate(sorted(installed))],
                   "error": None if reachable else "refused"}
 
@@ -159,7 +164,8 @@ def fake_models(monkeypatch):
                             - (m.get("vram_gb") or 0)) for m in resident), 2),
                     "ollama_held_vram_gb": round(sum(
                         m.get("vram_gb") or 0 for m in resident), 2),
-                    "reserve_ram_gb": 2.0, "reserve_vram_gb": 0.4,
+                    "reserve_ram_gb": config.ROUTER_RESERVE_RAM_GB,
+                    "reserve_vram_gb": config.ROUTER_RESERVE_VRAM_GB,
                     "sequential_loading": True}
 
         monkeypatch.setattr(hardware, "detect", lambda: hw)

@@ -55,7 +55,39 @@ TASKS: dict[str, dict[str, Any]] = {
 # When two task types score the same, the more specific one wins.
 _TIE_ORDER = ["vision", "code", "calculation", "extraction", "summarize",
               "doc_qa"]
-_PLACEMENT_SPEED = {"resident": 1.0, "gpu": 1.0, "gpu+cpu": 0.6, "cpu": 0.45}
+_PLACEMENT_SPEED = {"resident": 1.0, "gpu": 1.0, "resident-split": 0.6,
+                    "gpu+cpu": 0.6, "cpu": 0.45}
+# Placements where every layer is on the GPU. The router prefers these over
+# anything that splits across GPU+RAM (a 7B model split on a 6 GB laptop GPU
+# answered in 95 s) unless no capable model fits fully.
+_FULL_GPU = {"resident", "gpu"}
+
+# What Ollama's /api/tags "capabilities" mean in registry terms.
+_OLLAMA_CAPS = {"completion": {"chat", "reasoning", "code"},
+                "tools": {"tools"}, "vision": {"vision"},
+                "embedding": {"embed"}}
+
+
+def effective_capabilities(spec: registry.ModelSpec,
+                           ollama_caps: list[str] | None
+                           ) -> tuple[frozenset[str], list[str]]:
+    """The registry's capabilities, corrected by what Ollama reports for the
+    installed model. Ollama is authoritative on tool calling: a model whose
+    template has no tool support cannot be driven by the agent however the
+    registry describes it, and one that has it gains the capability.
+    Returns (capabilities, notes about any disagreement)."""
+    if not ollama_caps:
+        return spec.capabilities, []
+    supported: set[str] = set()
+    for c in ollama_caps:
+        supported |= _OLLAMA_CAPS.get(c, set())
+    eff = (set(spec.capabilities) & supported) | \
+        ({"tools"} if "tools" in ollama_caps else set())
+    notes = [f"registry lists {c} but Ollama does not report it"
+             for c in sorted(set(spec.capabilities) - eff)]
+    notes += [f"Ollama reports {c}; registry does not list it"
+              for c in sorted(eff - set(spec.capabilities))]
+    return frozenset(eff), notes
 
 
 # ---------------------------------------------------------------------------
@@ -70,18 +102,31 @@ _RULES: dict[str, list[tuple[str, float]]] = {
         (r"\b(python|javascript|sql)\b", 2), (r"```", 3),
         (r"\bdef \w+\(", 3), (r"\b(unit test|bug in|refactor)\b", 2),
     ],
+    # Calculation is scored on a copy of the text with document IDs,
+    # equipment tags and dates masked out, and only counts when there is
+    # calculation INTENT (_CALC_INTENT). "INC-2026-0042" is not 2026 - 0042.
     "calculation": [
-        (r"\b(calculate|compute|work out)\b", 4),
+        (r"\b(calculate|compute|work out|estimate|size|sizing|"
+         r"determine the (rate|flow|size|value))\b", 4),
         (r"\b(average|mean|median|std|standard deviation|slope|trend line|"
-         r"regression|percent(age)?|ratio|sum of|total of)\b", 3),
-        (r"\bhow many (days|hours|weeks|months)\b", 3),
+         r"regression|percent(age)?|ratio|sum of|total of|rate of change)\b", 3),
+        (r"\bhow many (days|hours|weeks|months|minutes)\b", 3),
         (r"\bconvert\b[^?!]{0,40}\b(to|into|in)\b", 3),   # "7.1 mm/s to"
-        (r"\d+(\.\d+)?\s*[-+*/x]\s*\d+(\.\d+)?", 3),
+        (r"\bhow much\b", 2),
+        (r"\b(formula|equation)\b", 2),
+        # Arithmetic between standalone numbers; a minus needs spaces around
+        # it so a range or ID is never read as a subtraction.
+        (r"(?<![\w.-])\d+(\.\d+)?\s*(?:[+*/x×]|\s-\s)\s*\d+(\.\d+)?"
+         r"(?![\w-])", 2),
+        (r"\b\d+(\.\d+)?\s*(mm/s|kw|mw|bar|psi|m3/h|m³/h|kg|tonnes?|"
+         r"litres?|l/min|degc|°c|rpm|%)", 1),
     ],
     "summarize": [
         (r"\bsummari[sz]e|\bsummary\b|\boverview\b|\btl;?dr\b", 4),
-        (r"\b(draft|write|prepare)\b[^.?!]{0,30}\b(report|memo|e-?mail|"
-         r"briefing|note|letter|deck|presentation|slides?)\b", 4),
+        (r"\b(draft|write|prepare|create|make|produce|generate)\b[^.?!]{0,40}"
+         r"\b(report|memo|e-?mail|briefing|note|letter|deck|presentation|"
+         r"slides?|word|docx|excel|xlsx|workbook|spreadsheet|pptx|pdf|"
+         r"chart)\b", 4),
         (r"\b(rewrite|rephrase|condense)\b", 3),
     ],
     "extraction": [
@@ -108,6 +153,28 @@ _RULES: dict[str, list[tuple[str, float]]] = {
 _COMPILED = {t: [(re.compile(p, re.I), w) for p, w in rules]
              for t, rules in _RULES.items()}
 
+# Words that mean "please calculate something". Without one of these, digits,
+# units and arithmetic-looking strings never make a request a Calculation.
+_CALC_INTENT = re.compile(
+    r"\b(calculate|compute|work out|estimate|size|sizing|determine the "
+    r"(rate|flow|size|value)|average|mean|median|std|standard deviation|"
+    r"slope|trend line|regression|percent(age)?|ratio|sum of|total of|"
+    r"rate of change|how many (days|hours|weeks|months|minutes)|how much|"
+    r"convert|formula|equation)\b", re.I)
+
+# Document IDs (INC-2026-0042, MOC-2026-0087, SOP-CDU2-014, WO-26-15118),
+# equipment tags (P-2104B, PSV-2141) and dates, masked before the
+# calculation rules run.
+_IDENTIFIER_RE = re.compile(
+    r"\b[A-Z][A-Z0-9]{0,9}(?:-[A-Z0-9]+)+\b"            # IDs and tags
+    r"|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"  # dates
+    r"|\b(19|20)\d{2}\b",                              # years
+    re.I)
+
+
+def _mask_identifiers(text: str) -> str:
+    return _IDENTIFIER_RE.sub(" ID ", text or "")
+
 
 @dataclass
 class Classification:
@@ -129,12 +196,20 @@ def classify(text: str, *, has_image: bool = False,
     text = text or ""
     scores: dict[str, float] = {t: 0.0 for t in _TIE_ORDER}
     matched: dict[str, list[str]] = {t: [] for t in _TIE_ORDER}
+    masked = _mask_identifiers(text)
     for task, rules in _COMPILED.items():
+        subject = masked if task == "calculation" else text
         for rx, w in rules:
-            m = rx.search(text)
+            m = rx.search(subject)
             if m:
                 scores[task] += w
                 matched[task].append(m.group(0)[:40])
+    if scores["calculation"] and not _CALC_INTENT.search(masked):
+        # Numbers, units or a formula alone are not a request to calculate.
+        matched["doc_qa"] += [f"numbers without calculation intent: "
+                              f"{m}" for m in matched["calculation"][:1]]
+        scores["calculation"] = 0.0
+        matched["calculation"] = []
     if has_image:
         scores["vision"] += 10
         matched["vision"].append("<image attached>")
@@ -220,9 +295,14 @@ def invalidate_cache() -> None:
 
 def _installed_names(reg: registry.Registry, installed: list[str]
                      ) -> dict[str, str]:
-    """registry tag -> the installed Ollama name for it."""
+    """registry tag -> the installed Ollama name for it. When a model is
+    installed under both its tag and an alias (qwen2.5:7b-instruct and
+    qwen2.5:7b are the same weights), the tag wins, so one name is used
+    everywhere and Ollama never loads the same weights twice."""
     out: dict[str, str] = {}
-    for name in installed:
+    for name in sorted(installed, key=lambda n: (
+            not (reg.match_installed(n) and reg.match_installed(n).tag == n),
+            n)):
         spec = reg.match_installed(name)
         if spec and spec.tag not in out:
             out[spec.tag] = name
@@ -272,10 +352,14 @@ def _preference_order(reg: registry.Registry, pref_key: str) -> list[str]:
     return order
 
 
-def _placement(spec: registry.ModelSpec, head: dict, resident: set[str],
-               has_gpu: bool) -> tuple[str | None, str]:
+def _placement(spec: registry.ModelSpec, head: dict,
+               resident: dict[str, bool], has_gpu: bool
+               ) -> tuple[str | None, str]:
+    """resident: registry tag -> True if that loaded model is fully on GPU."""
     if spec.tag in resident:
-        return "resident", "already loaded in Ollama"
+        return (("resident", "already loaded, fully on GPU")
+                if resident[spec.tag] else
+                ("resident-split", "already loaded, split across GPU+RAM"))
     reclaim_ram = head["ollama_held_ram_gb"] if head["sequential_loading"] \
         else 0.0
     reclaim_vram = head["ollama_held_vram_gb"] if head["sequential_loading"] \
@@ -312,8 +396,14 @@ def route(task: str, *, need_tools: bool = False,
     head = hardware.headroom(state["resident"])
     installed = _installed_names(reg, state["models"]) \
         if state["reachable"] else {}
-    resident = {reg.match_installed(n).tag for n in resident_names
-                if n and reg.match_installed(n)}
+    resident: dict[str, bool] = {}
+    for m in state["resident"]:
+        spec_r = reg.match_installed(m.get("name") or "")
+        if spec_r:
+            size, vram = m.get("size_gb") or 0, m.get("vram_gb") or 0
+            resident[spec_r.tag] = vram > 0 and vram >= size - 0.05
+    ollama_caps = {d.get("name"): d.get("capabilities")
+                   for d in state.get("details") or []}
     unregistered = sorted(n for n in state["models"]
                           if not reg.match_installed(n))
     weights = hardware.PROFILE_WEIGHTS[hw.profile]
@@ -322,10 +412,15 @@ def route(task: str, *, need_tools: bool = False,
 
     candidates: list[dict] = []
     for spec in reg.models:
-        missing = [c for c in requires if c not in spec.capabilities]
+        inst = installed.get(spec.tag)
+        caps, cap_notes = effective_capabilities(
+            spec, ollama_caps.get(inst) if inst else None)
+        missing = [c for c in requires if c not in caps]
         placement, fit_note = _placement(spec, head, resident, has_gpu)
-        c = {"tag": spec.tag, "installed_as": installed.get(spec.tag),
+        c = {"tag": spec.tag, "installed_as": inst,
              "capable": not missing, "missing": missing,
+             "capabilities": sorted(caps), "capability_notes": cap_notes,
+             "full_gpu": placement in _FULL_GPU,
              "fits": placement is not None, "placement": placement,
              "fit_note": fit_note, "quality": spec.score_for(t["dim"]),
              "speed": spec.speed, "score": None, "rejected_because": None}
@@ -342,7 +437,7 @@ def route(task: str, *, need_tools: bool = False,
             bonus = 0.0
             if spec.tag in prefs:
                 bonus += 0.6 * (1 - prefs.index(spec.tag) / max(len(prefs), 1))
-            if placement == "resident":
+            if placement in ("resident", "resident-split"):
                 bonus += 0.3
             c["score"] = round(
                 weights["quality"] * c["quality"]
@@ -377,16 +472,29 @@ def route(task: str, *, need_tools: bool = False,
             reason = (f"forced to {forced_c['tag']} for evaluation; "
                       f"{forced_c['fit_note']}")
     elif eligible:
-        chosen = pick(eligible)
-        others = len(eligible) - 1
+        full = [c for c in eligible if c["full_gpu"]]
+        pool = full or eligible
+        chosen = pick(pool)
+        others = len(pool) - 1
+        where = ("that fit fully in VRAM" if full else
+                 "that fit memory (none fits fully in VRAM, so this one "
+                 "splits across GPU+RAM and will be slower)"
+                 if has_gpu else "that fit in RAM")
         reason = (f"best {t['dim']} score ({chosen['quality']:g}/10) for "
                   f"{t['label']} among {others + 1} installed capable model"
-                  f"{'s' if others else ''} that fit; {chosen['fit_note']}"
+                  f"{'s' if others else ''} {where}; {chosen['fit_note']}"
                   f"; profile {hw.profile}")
+        skipped = [c["tag"] for c in eligible
+                   if full and not c["full_gpu"]]
+        if skipped:
+            reason += (f"; passed over {', '.join(skipped)} because it would "
+                       f"split across GPU+RAM")
     else:
         tight = [c for c in candidates if c["capable"] and c["installed_as"]]
         if tight:
-            chosen = min(tight, key=lambda c: reg.get(c["tag"]).ram_gb)
+            # Smallest first; among equal sizes, the better one for the task.
+            chosen = min(tight, key=lambda c: (reg.get(c["tag"]).ram_gb,
+                                               -(c["score"] or 0)))
             status = "degraded"
             reason = (f"no installed {t['label']}-capable model fits free "
                       f"memory; using the smallest capable one "
@@ -441,12 +549,13 @@ def route(task: str, *, need_tools: bool = False,
 def hardware_fit(spec: registry.ModelSpec, hw: hardware.Hardware) -> str:
     """How a model would run on this machine's TOTAL memory (not what is
     free right now): 'gpu' (entirely in VRAM - fast), 'cpu' (in RAM, leaving
-    room for the OS and app - usable but slow), or 'too big'."""
+    room for the OS and app - usable but slow; 'gpu+cpu' when a GPU exists
+    but the model has to split across it and RAM), or 'too big'."""
     if hw.gpu_name and spec.vram_gb <= hw.vram_total_gb - \
             config.ROUTER_RESERVE_VRAM_GB:
         return "gpu"
     if spec.ram_gb <= hw.ram_total_gb * 0.6:
-        return "cpu"
+        return "gpu+cpu" if hw.gpu_name else "cpu"
     return "too big"
 
 
@@ -461,7 +570,7 @@ def recommend(task: str, *, need_tools: bool = False,
     t = TASKS[task]
     requires = list(t["requires"]) + (["tools"] if need_tools else [])
     capable = [s for s in reg.models if s.can(*requires)]
-    for tier in ("gpu", "cpu"):
+    for tier in ("gpu", "gpu+cpu", "cpu"):
         pool = [s for s in capable if hardware_fit(s, hw) == tier]
         if pool:
             return max(pool, key=lambda s: (s.score_for(t["dim"]), s.speed,

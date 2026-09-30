@@ -159,7 +159,8 @@ def test_launched_server_never_reaches_out():
     port = _free_port()
     env = _env()
     data_dir = Path(env["SIH_DATA_DIR"])
-    proc = subprocess.Popen([PY, str(ROOT / "launch.py"), "--port", str(port)],
+    proc = subprocess.Popen([PY, str(ROOT / "launch.py"), "--port", str(port),
+                             "--no-warmup"],
                             cwd=ROOT, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
     try:

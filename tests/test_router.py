@@ -84,7 +84,7 @@ def test_code_without_a_code_model_is_unavailable(fake_models):
 
 def test_picks_model_that_fits_free_memory(fake_models):
     both = ["qwen2.5:7b-instruct", "qwen2.5:3b-instruct"]
-    fake_models(both, vram_free=5.9, ram_free=10)
+    fake_models(both, vram_total=12, vram_free=11.5, ram_free=10)
     assert router.route("doc_qa", need_tools=True, log=False).model \
         == "qwen2.5:7b-instruct"
     fake_models(both, vram_free=3.0, ram_free=4.5)        # 7b fits nowhere
@@ -205,13 +205,19 @@ def test_status_probes_are_not_audited(fake_models, audit_file):
         '"router.decision"' not in audit_file.read_text()
 
 
-def test_recommend_fits_this_class_of_hardware(fake_models):
+def test_recommend_fits_this_class_of_hardware(fake_models, monkeypatch):
+    monkeypatch.setattr(config, "ROUTER_RESERVE_VRAM_GB", 1.2)
     hw = fake_models([], ram_total=16, vram_total=6.0)
-    assert router.recommend("doc_qa", need_tools=True, hw=hw).tag \
-        == "qwen2.5:7b-instruct"
-    assert router.recommend("code", hw=hw).tag == "qwen2.5-coder:7b"
+    usable = 6.0 - 1.2
+    chat = router.recommend("doc_qa", need_tools=True, hw=hw)
+    assert chat.can("chat", "tools") and chat.vram_gb <= usable
     vision = router.recommend("vision", hw=hw)
-    assert vision.vram_gb <= 5.6                       # fits the 6 GB GPU
+    assert vision.vram_gb <= usable                    # fits the 6 GB GPU
+    code = router.recommend("code", hw=hw)
+    assert code.can("code") and code.vram_gb <= usable
+    big = fake_models([], ram_total=64, vram_total=24.0)
+    assert router.recommend("doc_qa", need_tools=True, hw=big).tag \
+        == "qwen2.5:7b-instruct"
     cpu = fake_models([], ram_total=8, gpu=False)
     small = router.recommend("doc_qa", need_tools=True, hw=cpu)
     assert small.ram_gb <= 8 * 0.6

@@ -558,9 +558,17 @@ def search(query: str, k: int | None = None, *,
     return out
 
 
-def search_by_tag(tag: str, k: int = 10) -> list[dict]:
-    """Everything the corpus says about one item of equipment, across all
-    documents. Backs the 'equipment dossier' tool."""
+def search_by_tag(tag: str, k: int = 10, *, query: str | None = None,
+                  per_doc: int = 2) -> list[dict]:
+    """What the corpus says about one item of equipment, across documents.
+    Backs the 'equipment dossier' tool.
+
+    With `query` (the user's question), the tag's passages are ranked by
+    relevance to it. Without that, a heavily-mentioned tag like P-2104B
+    returned its passages in index order and the one the question was about
+    (the August vibration reading, the night-shift log) never made the cut.
+    At most `per_doc` passages per document keeps it a cross-document view.
+    """
     load()
     t = tag.upper().strip()
     idxs = sorted(_TAG_MAP.get(t, set()))
@@ -572,21 +580,24 @@ def search_by_tag(tag: str, k: int = 10) -> list[dict]:
             if idxs:
                 t = f
                 break
-    out = []
-    for i in idxs[:k * 3]:
+    if query and idxs:
+        ranked = search(f"{query} {t}", k=len(_CHUNKS),
+                        per_doc_cap=len(_CHUNKS))
+        rank = {h["chunk_id"]: n for n, h in enumerate(ranked)}
+        idxs = sorted(idxs, key=lambda i: rank.get(_CHUNKS[i]["chunk_id"],
+                                                   len(_CHUNKS) + i))
+    out, per = [], {}
+    for i in idxs:
         c = dict(_CHUNKS[i])
-        c["matched_tag"] = t
-        out.append(c)
-    # One chunk per (doc, page) keeps a dossier readable.
-    seen: set[tuple[str, int]] = set()
-    uniq = []
-    for c in out:
-        key = (c["doc_id"], c["page_start"])
-        if key in seen:
+        if per.get(c["doc_id"], 0) >= per_doc:
             continue
-        seen.add(key)
-        uniq.append(c)
-    return uniq[:k]
+        per[c["doc_id"]] = per.get(c["doc_id"], 0) + 1
+        c["matched_tag"] = t
+        c.pop("body", None)
+        out.append(c)
+        if len(out) >= k:
+            break
+    return out
 
 
 def all_tags() -> list[dict]:

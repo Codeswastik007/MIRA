@@ -129,7 +129,8 @@ def _fake_chat(messages, model=None, **kw):
 
 def test_full_scorecard_run(monkeypatch, tmp_path, fake_models, sandbox_dir):
     from core import llm
-    fake_models(["qwen2.5-coder:7b", "qwen2.5:3b-instruct"])
+    fake_models(["qwen2.5-coder:7b", "qwen2.5:3b-instruct"], vram_total=12,
+                vram_free=11.5)
     monkeypatch.setattr(config, "SCORECARDS", tmp_path / "scorecards")
     monkeypatch.setattr(llm, "chat", _fake_chat)
     monkeypatch.setattr(llm, "_get", lambda path, timeout=10: {

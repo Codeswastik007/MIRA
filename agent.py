@@ -284,6 +284,13 @@ def _system_prompt() -> str:
         Only cite sources a tool actually returned to you in this
         conversation.
 
+        Be specific. Give the exact values the passages contain - readings
+        with their units and dates, document, work-order and equipment IDs,
+        people's names, costs and durations - copied as written, rather than
+        summarising them away. If the passages give several different
+        values (e.g. a monthly logged reading and a handheld spot reading),
+        say which is which.
+
         For arithmetic, statistics, unit conversions or trend calculations,
         call run_python_calculation rather than computing it yourself.
 
@@ -298,23 +305,73 @@ def _system_prompt() -> str:
     """).strip()
 
 
-def _hits_payload(hits: list[dict]) -> dict:
+def _clean_k(k) -> int | None:
+    """Models send k as 1, "1", "0", 50 or "all". Fewer than 3 passages
+    starves the answer (llama3.2:3b asked for k="1" and k="0" on its first
+    live run), and more than 12 floods the context, so clamp."""
+    try:
+        k = int(float(k))
+    except (TypeError, ValueError):
+        return None
+    if k < 3:
+        return None                       # use the default (RETRIEVE_K)
+    return min(k, 12)
+
+
+def _clean_doc_filter(raw) -> tuple[list[str] | None, list[str]]:
+    """Returns (filter to apply or None, ids that were dropped). Accepts a
+    list, a single id, or a JSON-encoded list as a string ("[]" arrived
+    live and filtered out EVERY document). Unknown ids are dropped rather
+    than silently returning nothing; an empty filter means no filter."""
+    if raw is None or raw == "":
+        return None, []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            raw = [raw]
+    if not isinstance(raw, list):
+        raw = [raw]
+    wanted = [str(x).strip() for x in raw if str(x).strip()]
+    if not wanted:
+        return None, []
+    known = {d["doc_id"].upper() for d in kb.documents()}
+    keep = [w for w in wanted if w.upper() in known]
+    dropped = [w for w in wanted if w.upper() not in known]
+    return (keep or None), dropped
+
+
+def _passage_text(h: dict) -> str:
+    text = h.get("text") or ""
+    if text.startswith("[") and "\n" in text:      # the chunk header repeats
+        text = text.split("\n", 1)[1]              # doc/title/page: drop it
+    return text.strip()
+
+
+def _hits_payload(hits: list[dict], budget: int | None = None) -> dict:
     """Shape kb.search()/kb.search_by_tag() results for the model, and pull
     out the citation strings so the agent can stamp them onto any document it
-    later generates."""
+    later generates.
+
+    Every passage is shortened to fit the tool-result budget. The result used
+    to be cut off at MAX_TOOL_RESULT_CHARS as one string, which chopped the
+    last passages - often the relevant ones - and left broken JSON."""
+    budget = budget or (config.MAX_TOOL_RESULT_CHARS - 600)
+    per = max(350, budget // max(len(hits), 1) - 120)
     citations = sorted({h.get("citation") for h in hits if h.get("citation")})
+    results = []
+    for h in hits:
+        text = _passage_text(h)
+        if len(text) > per:
+            text = text[:per - 1].rstrip() + "…"
+        results.append({"citation": h.get("citation"),
+                        "doc_id": h.get("doc_id"), "text": text})
     return {
-        "results": [
-            {
-                "citation": h.get("citation"),
-                "doc_id": h.get("doc_id"),
-                "title": h.get("title"),
-                "text": h.get("text"),
-                "score": h.get("score"),
-            }
-            for h in hits
-        ],
+        "results": results,
         "count": len(hits),
+        "cite_as": "Cite each fact with its passage's citation in square "
+                   "brackets, e.g. [" + (hits[0].get("citation") if hits
+                                         else "DOC-ID p.1") + "].",
         "_citations": citations,   # stripped out before the model sees it
     }
 
@@ -346,6 +403,13 @@ class Agent:
         # force_model pins one registry model (used by scripts/eval_router.py);
         # the router still refuses it if it cannot do the task.
         self.decision = None
+        self._nudged = False
+        self._deliverables_nudged = False
+        self.made_files: list[str] = []
+        self.tools_called: set[str] = set()
+        self.timing: dict = {"steps": 0, "total_s": 0.0, "load_s": 0.0,
+                             "eval_tokens": 0, "eval_s": 0.0, "cold": False,
+                             "tokens_per_s": 0.0}
         self.force_model = force_model
         self.actor = actor
 
@@ -397,6 +461,16 @@ class Agent:
         self.last_question = question
         self.messages.append({"role": "user", "content": question})
         self.step_count = 0
+        self.timing = {"steps": 0, "total_s": 0.0, "load_s": 0.0,
+                       "eval_tokens": 0, "eval_s": 0.0, "cold": False,
+                       "tokens_per_s": 0.0}
+        # Sources are per question: citations retrieved for an earlier
+        # question must not verify (or be stamped onto) a later answer.
+        self.last_citations = []
+        self._nudged = False
+        self._deliverables_nudged = False
+        self.made_files: list[str] = []
+        self.tools_called = set()
         # Route once per question: classify the task, pick the model. Every
         # step of this question uses it, and every event carries it.
         cls = router.classify(
@@ -474,6 +548,7 @@ class Agent:
             try:
                 reply = llm.chat(self.messages, model=self._model(),
                                  tools=self.tool_schemas())
+                self._add_timing(reply)
             except llm.LLMError as exc:
                 events.append({"type": "error", "text": str(exc),
                                "llm_unavailable": True,
@@ -489,11 +564,34 @@ class Agent:
                                  or {"role": "assistant",
                                      "content": reply["content"]})
 
+            if not calls and llm.looks_like_tool_call(reply["content"]):
+                # A tool call written as text that could not be parsed into
+                # a runnable call. Never show it to the user as an answer:
+                # tell the model and let it try again.
+                self.messages.append({"role": "user", "content": (
+                    "Your last reply was a tool call written as text, and it "
+                    "could not be run. Either call a tool through the tools "
+                    "interface, or answer in plain prose, citing sources in "
+                    "square brackets.")})
+                events.append({"type": "tool_error", "name": "malformed "
+                               "tool call", "result": {"error": "The model "
+                               "wrote a tool call as text that could not be "
+                               "parsed; asked it to retry."}})
+                continue
+
             if not calls:
+                nudge = (self._grounding_nudge(reply["content"])
+                         or self._deliverables_nudge())
+                if nudge:
+                    self.messages.append({"role": "user", "content": nudge})
+                    events.append({"type": "tool_error",
+                                   "name": "grounding check",
+                                   "result": {"error": nudge}})
+                    continue
                 events.append({
                     "type": "answer", "text": reply["content"],
                     "model": reply["model"], "elapsed_s": reply["elapsed_s"],
-                    "route": self._route(),
+                    "route": self._route(), "timing": dict(self.timing),
                 })
                 return events
 
@@ -529,8 +627,85 @@ class Agent:
             "type": "error",
             "text": f"Stopped after {config.MAX_AGENT_STEPS} steps without a "
                     f"final answer. Try a narrower question.",
+            "route": self._route(), "timing": dict(self.timing),
         })
         return events
+
+    _FORMAT_WORDS = {
+        "docx": (r"\b(word|docx)\b", "generate_document", "format docx"),
+        "pdf": (r"\bpdf\b", "generate_document", "format pdf"),
+        "pptx": (r"\b(pptx|powerpoint|slides?|deck)\b", "generate_document",
+                 "format pptx"),
+        "xlsx": (r"\b(excel|xlsx|workbook|spreadsheet)\b",
+                 "generate_spreadsheet", ""),
+        "png": (r"\b(chart|graph|plot)\b", "generate_chart", ""),
+    }
+
+    def _requested_formats(self) -> list[str]:
+        import re
+        q = self.last_question or ""
+        return [f for f, (rx, _, _) in self._FORMAT_WORDS.items()
+                if re.search(rx, q, re.I)]
+
+    def _deliverables_nudge(self) -> str | None:
+        """The person asked for several files (e.g. a Word report AND an
+        Excel workbook) and the model stopped after one. Remind it once of
+        what is still missing. Every file still waits at the approval gate."""
+        if self._deliverables_nudged:
+            return None
+        made = {f.rsplit(".", 1)[-1] for f in self.made_files}
+        missing = [f for f in self._requested_formats() if f not in made]
+        if not missing:
+            return None
+        self._deliverables_nudged = True
+        asks = [f"{self._FORMAT_WORDS[f][1]}"
+                + (f" ({self._FORMAT_WORDS[f][2]})"
+                   if self._FORMAT_WORDS[f][2] else "") for f in missing]
+        return ("You were also asked for: " + ", ".join(missing)
+                + ". Call " + " and ".join(asks) + " now, using the same "
+                "sources, then give your final answer.")
+
+    def _grounding_nudge(self, answer: str) -> str | None:
+        """For a question about the documents, one chance to fix an answer
+        that is not grounded: no search at all, or no citations. Small
+        models (llama3.2:3b on the first live run) often answer from memory
+        or drop the [citations]. The retry never invents a citation - it
+        asks the model to cite what it actually retrieved - and if it still
+        does not, the answer is shown with the amber uncited warning."""
+        from core import citecheck
+        task = self.decision.task if self.decision else None
+        if task not in ("doc_qa", "extraction", "summarize") or self._nudged:
+            return None
+        if not self.last_citations and not (self.tools_called & {
+                "list_documents", "list_equipment_tags",
+                "search_knowledge_base", "get_equipment_dossier"}):
+            self._nudged = True
+            return ("Do not answer from memory. First call "
+                    "search_knowledge_base (or get_equipment_dossier for an "
+                    "equipment tag) to find the relevant passages, then "
+                    "answer only from them.")
+        if task != "summarize" and self.last_citations and \
+                not citecheck.extract_citations(answer):
+            self._nudged = True
+            sources = "; ".join(self.last_citations[:8])
+            return ("Rewrite your answer so that every fact is followed by "
+                    "its source in square brackets, copied exactly from the "
+                    f"passages you retrieved, for example [{self.last_citations[0]}]. "
+                    f"Sources available: {sources}. Keep the same facts; do "
+                    "not add anything you did not find.")
+        return None
+
+    def _add_timing(self, reply: dict) -> None:
+        """Wall time, model-load (cold start) time and generation speed,
+        summed over every step of the current question."""
+        t = self.timing
+        t["steps"] += 1
+        t["total_s"] = round(t["total_s"] + (reply.get("elapsed_s") or 0), 2)
+        t["load_s"] = round(t["load_s"] + (reply.get("load_s") or 0), 2)
+        t["eval_tokens"] += reply.get("eval_tokens") or 0
+        t["eval_s"] = round(t["eval_s"] + (reply.get("eval_s") or 0), 2)
+        t["cold"] = t["load_s"] >= 1.0
+        t["tokens_per_s"] = round(t["eval_tokens"] / t["eval_s"], 1)             if t["eval_s"] else 0.0
 
     def _invoke(self, name: str, tool: dict, arguments: dict) -> dict:
         """Actually call a tool function, capture citations, append the tool
@@ -541,6 +716,10 @@ class Agent:
         except Exception as exc:  # noqa: BLE001
             result = {"error": f"{type(exc).__name__}: {exc}"}
 
+        self.tools_called.add(name)
+        if isinstance(result, dict) and result.get("ok") and \
+                result.get("filename"):
+            self.made_files.append(result["filename"])
         citations = (result.pop("_citations", None)
                     if isinstance(result, dict) else None)
         if citations:
@@ -564,22 +743,21 @@ class Agent:
         query = str(args.get("query", "")).strip()
         if not query:
             return {"error": "query is required"}
-        k = args.get("k")
-        try:
-            k = int(k) if k not in (None, "") else None
-        except (TypeError, ValueError):
-            k = None
-        doc_filter = args.get("doc_filter")
-        if isinstance(doc_filter, str):
-            doc_filter = [doc_filter]
+        k = _clean_k(args.get("k"))
+        doc_filter, dropped = _clean_doc_filter(args.get("doc_filter"))
         hits = kb.search(query, k=k, doc_filter=doc_filter)
-        return _hits_payload(hits)
+        out = _hits_payload(hits)
+        if dropped:
+            out["note"] = (f"Ignored unknown document id(s) {dropped} in "
+                           f"doc_filter; searched all documents instead.")
+        return out
 
     def _tool_dossier(self, args: dict) -> dict:
         tag = str(args.get("tag", "")).strip()
         if not tag:
             return {"error": "tag is required"}
-        hits = kb.search_by_tag(tag)
+        # Rank the tag's passages by the question actually asked.
+        hits = kb.search_by_tag(tag, k=8, query=self.last_question)
         out = _hits_payload(hits)
         out["tag"] = tag
         return out

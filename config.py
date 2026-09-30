@@ -54,7 +54,14 @@ VISION_MODEL_FALLBACKS = ["llava:7b", "qwen2.5vl:7b", "minicpm-v"]
 
 # Memory the router always leaves free for the OS, the app and the browser.
 ROUTER_RESERVE_RAM_GB = 2.0
-ROUTER_RESERVE_VRAM_GB = 0.4
+# VRAM the router assumes Ollama cannot use, below what nvidia-smi reports
+# free. Ollama keeps a 457 MiB minimum, and on Windows (WDDM) it also sees
+# ~0.8 GB less free VRAM than nvidia-smi. Calibrated on the RTX 3050 6 GB:
+# with 5.9 GB free per nvidia-smi, Ollama put at most 4.3 GB of a 7B model on
+# the GPU (5.38 GB needed -> split) while 3.1 GB and 2.4 GB models loaded
+# fully. 1.2 GB reproduces exactly that. Override with SIH_VRAM_RESERVE_GB.
+ROUTER_RESERVE_VRAM_GB = float(os.environ.get(
+    "SIH_VRAM_RESERVE_GB", "1.2" if os.name == "nt" else "0.5"))
 # Optional small-model tie-break for the task classifier. Off by default: the
 # rule-based classifier decides; the model is only asked when two task types
 # tie and it is installed.
@@ -71,7 +78,13 @@ NUM_PREDICT = 1400            # max tokens in a reply
 
 # VRAM discipline. With 8-12 GB shared across a team, never hold two models.
 SEQUENTIAL_MODEL_LOADING = True
-KEEP_ALIVE = "5m"             # how long Ollama holds a model after last use
+# Keep the chat model resident between questions: reloading a model costs
+# 10-35 s on the reference laptop. launch.py preloads it at start-up.
+KEEP_ALIVE = "30m"            # how long Ollama holds a model after last use
+# Run embeddings on the CPU. nomic-embed-text is tiny and fast there, and on
+# a 6 GB GPU its 0.3 GB of VRAM is the difference between a model fitting
+# fully on the GPU or splitting.
+EMBED_ON_CPU = True
 KEEP_ALIVE_RELEASE = 0        # value used to force-unload a model
 
 # ---------------------------------------------------------------------------
@@ -123,6 +136,18 @@ SANDBOX_ALLOWED_IMPORTS = {
     "bisect", "operator", "numbers", "time",
     "pandas", "numpy", "openpyxl", "matplotlib", "mpl_toolkits",
     "pandas._libs", "numpy._core",
+}
+# Private stdlib helpers that the allowlisted modules import lazily from C
+# code, where Python reports the model's own frame as the importer.
+# datetime.strptime -> _strptime failed the first live scorecard ("importing
+# '_strptime' is not permitted"). The runtime hook lets these through; an
+# import statement naming one in the model's code is still refused by the
+# static check, which only accepts SANDBOX_ALLOWED_IMPORTS.
+SANDBOX_IMPLICIT_IMPORTS = {
+    "_strptime", "_datetime", "_pydatetime", "_decimal", "_pydecimal",
+    "_json", "_statistics", "_random", "_heapq", "_bisect", "_csv",
+    "_operator", "_functools", "_collections", "_string", "encodings",
+    "calendar", "locale", "_locale",
 }
 
 # ---------------------------------------------------------------------------

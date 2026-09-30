@@ -370,14 +370,18 @@ def _verify_and_store_private(chat_id: str, question: str,
     SS.trace = events
 
     if answer_event:
-        report = citecheck.verify(answer_event["text"], ag.last_citations)
+        task = (answer_event.get("route") or {}).get("task")
+        report = citecheck.verify(
+            answer_event["text"], ag.last_citations,
+            require_citations=task in ("doc_qa", "extraction"))
         text = citecheck.annotate(answer_event["text"], report)
         chatstore.add_message(chat_id, "assistant", text,
                               {"model": answer_event.get("model"),
                                "elapsed_s": answer_event.get("elapsed_s"),
                                "citations": list(ag.last_citations),
                                "verification": report,
-                               "route": answer_event.get("route")})
+                               "route": answer_event.get("route"),
+                               "timing": answer_event.get("timing")})
         audit.log("answer.citations_verified",
                  {"chat_id": chat_id, "ok": report["ok"],
                   "counts": report["counts"]}, actor=USER["username"])
@@ -455,8 +459,24 @@ def _trace_steps() -> list[dict]:
     return steps
 
 
-def _route_caption(route: dict | None) -> None:
-    """The model that produced a message, and a one-line why."""
+def _timing_line(t: dict | None) -> str:
+    """'14.2 s - warm - 3 steps - 21 tok/s', or with the cold-start cost."""
+    if not t or not t.get("steps"):
+        return ""
+    heat = (f"cold start (model load {t['load_s']:g} s)" if t.get("cold")
+            else "warm")
+    speed = (f" · {t['tokens_per_s']:g} tok/s"
+             if t.get("tokens_per_s") else "")
+    return (f"⏱ {t['total_s']:g} s · {heat} · "
+            f"{t['steps']} model call{'s' if t['steps'] != 1 else ''}{speed}")
+
+
+def _route_caption(route: dict | None, timing: dict | None = None) -> None:
+    """The model that produced a message, a one-line why, and how long it
+    took (cold start vs warm)."""
+    line = _timing_line(timing)
+    if line:
+        st.caption(line)
     if route:
         st.caption(f"🧭 {route.get('model') or 'no model'} "
                    f"· {route.get('task_label', '')} · "
@@ -496,7 +516,9 @@ def page_chat() -> None:
                                     for c in v.get("verified", []) or [])
                     chips += "".join(theme.citation(c, False)
                                      for c in v.get("unverified", []) or [])
-                    state = "normal" if v.get("ok") else "alarm"
+                    state = {"ok": "normal", "warn": "caution",
+                             "fail": "alarm"}.get(
+                        v.get("level") or ("ok" if v.get("ok") else "fail"))
                     if chips:
                         theme.raw(f'<div style="margin:.3rem 0 .1rem 0">'
                                   f'{chips}</div>')
@@ -513,11 +535,11 @@ def page_chat() -> None:
                                       actor=USER["username"])
                             SS.focus = {"citation": c, "passage": ""}
                             st.rerun()
-                if meta.get("model"):
+                if meta.get("model") and not meta.get("timing"):
                     st.caption(f"{meta['model']} \u00b7 "
                               f"{meta.get('elapsed_s', 0)}s \u00b7 "
                               f"computed on this machine")
-                _route_caption(meta.get("route"))
+                _route_caption(meta.get("route"), meta.get("timing"))
 
         ag = _get_or_restore_agent(chat["id"]) if mode == "private" else None
         pending = ag.pending if ag else None
@@ -1015,17 +1037,32 @@ def page_models() -> None:
         st.error(f"Model registry problem: {exc}")
         return
     installed = router._installed_names(reg, S["llm"].get("models") or [])
+    ollama_caps = {d.get("name"): d.get("capabilities")
+                   for d in S["llm"].get("model_details") or []}
+    mismatches = []
+    rows = []
+    for m in reg.models:
+        inst = installed.get(m.tag)
+        caps, notes = router.effective_capabilities(
+            m, ollama_caps.get(inst) if inst else None)
+        mismatches += [f"{m.tag}: {n}" for n in notes]
+        rows.append({
+            "Model": m.tag, "Installed": inst or "\u2014",
+            "Capabilities (used)": ", ".join(sorted(caps)),
+            "Ollama reports": ", ".join(ollama_caps.get(inst) or [])
+            if inst else "\u2014",
+            "Params (B)": m.params_b, "Download (GB)": m.download_gb,
+            "RAM / VRAM (GB)": f"{m.ram_gb:g} / {m.vram_gb:g}",
+            "Runs here": router.hardware_fit(m, hw),
+            "Context": m.context, "Licence": m.license,
+            "Quality": ", ".join(f"{k} {v:g}" for k, v in m.quality.items()),
+            "Speed": m.speed,
+        })
     st.markdown("###### Registry")
-    st.dataframe([{
-        "Model": m.tag, "Installed": installed.get(m.tag, "\u2014"),
-        "Capabilities": ", ".join(sorted(m.capabilities)),
-        "Params (B)": m.params_b, "Download (GB)": m.download_gb,
-        "RAM / VRAM (GB)": f"{m.ram_gb:g} / {m.vram_gb:g}",
-        "Runs here": router.hardware_fit(m, hw),
-        "Context": m.context, "Licence": m.license,
-        "Quality": ", ".join(f"{k} {v:g}" for k, v in m.quality.items()),
-        "Speed": m.speed,
-    } for m in reg.models], use_container_width=True, hide_index=True)
+    if mismatches:
+        st.warning("config/models.yaml disagrees with what Ollama reports "
+                   "(Ollama wins for routing): " + "; ".join(mismatches))
+    st.dataframe(rows, use_container_width=True, hide_index=True)
     extra = sorted(n for n in (S["llm"].get("models") or [])
                    if not reg.match_installed(n))
     if extra:

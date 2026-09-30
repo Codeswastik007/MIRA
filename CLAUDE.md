@@ -12,7 +12,7 @@ python -m venv .venv
 ```
 
 External runtimes (install once, while online):
-- Ollama (serves on `127.0.0.1:11434`). Which models to pull depends on the hardware: the Models page (or `router.recommend()`) says. On this project's reference laptop (RTX 3050 6 GB, 16 GB RAM): `qwen2.5:7b-instruct`, `qwen2.5-coder:7b`, `granite3.2-vision:2b`, `nomic-embed-text`.
+- Ollama (serves on `127.0.0.1:11434`). Which models to pull depends on the hardware: the Models page (or `router.recommend()`) says. The reference laptop (RTX 3050 6 GB, 16 GB RAM, Windows) has `llama3.2:3b`, `qwen2.5:7b-instruct` (and alias `qwen2.5:7b`), `qwen2.5-coder:7b`, `granite3.2-vision:2b` and `nomic-embed-text`. On it, Ollama can put at most ~4.3 GB of a model on the GPU, so **7B models always split** across GPU+RAM (~18 tok/s). The router therefore sends document Q&A to `llama3.2:3b` (fully on GPU, ~60 tok/s) and uses the 7B coder only for code/calculation. The calibration is `ROUTER_RESERVE_VRAM_GB` (1.2 GB on Windows, `SIH_VRAM_RESERVE_GB` to override). A browser running on the NVIDIA GPU (Brave did) takes ~1 GB more; set it to the integrated GPU in Windows graphics settings.
 - Tesseract OCR 5.4 (Windows: UB-Mannheim build at `C:\Program Files\Tesseract-OCR\tesseract.exe`). Pass the full path in `SIH_TESSERACT_CMD` rather than relying on PATH; if it's set, `launch.py` refuses to start unless it points at a working tesseract.
 
 ```bash
@@ -53,6 +53,12 @@ Retrieval eval (needs Ollama + `nomic-embed-text`; Tesseract for the scanned doc
 .venv/Scripts/python scripts/eval_retrieval.py
 ```
 
+Live end-to-end check against the REAL models (5 golden questions with verified citations, a sandbox calculation and a DOCX+XLSX deliverable through the approval gate, vision on the scanned log and the P&ID). It runs on a throwaway data dir and exits 0 only if everything passes; `--force-model <tag>` pins the agent checks:
+
+```bash
+.venv/Scripts/python scripts/live_check.py
+```
+
 Router scorecard (routed + every registry model forced; uninstalled ones are marked "not run"; results go to `data/scorecards/latest.json` and the Models page):
 
 ```bash
@@ -88,7 +94,8 @@ Built-in runtime self-checks:
 | `config.py` | Every knob: models, paths, limits, allow-lists. |
 | `core/llm.py` | The only Ollama client (chat, tools, embed, vision, VRAM unload). |
 | `config/models.yaml`, `core/registry.py` | Model registry: capabilities, memory, licence, quality/speed per model. Adding a model = one entry + `ollama pull`. |
-| `core/hardware.py`, `core/router.py` | Hardware profile (psutil + nvidia-smi); rule-based task classifier + per-task model choice (installed, capable, fits free memory), audited as `router.decision`. |
+| `core/hardware.py`, `core/router.py` | Hardware profile (psutil + nvidia-smi). Rule-based task classifier (IDs, tags, dates and numbers never mean Calculation without intent words). Per-task model choice: installed, capable per what **Ollama reports**, and a model that fits **fully in VRAM** beats one that splits. Audited as `router.decision`. |
+| `core/vision.py` | Reading scans/drawings: Tesseract OCR + tiled transcription by the routed vision model + JSON-mode field extraction by the routed text model. |
 | `core/scorecard.py`, `scripts/eval_router.py`, `data/eval/router_tasks.json` | Router scorecard: task suite with hidden code tests and field-level extraction checks. |
 | `core/netguard.py` | Monkey-patches socket connect/DNS to loopback-only; egress counters. |
 | `core/kb.py` | Hybrid retrieval: dense (numpy) + BM25 + exact equipment-tag boost, RRF. |
@@ -117,3 +124,5 @@ Built-in runtime self-checks:
 8. Keep `app.py` thin: tool logic goes in `agent.py`/`core`, styling goes in `ui/theme.py`, and configuration goes in `config.py`.
 9. A claim on the Security page goes in `core/claims.py` together with the test(s) that prove it. No test, no claim.
 10. Never hard-code a model name in code. Every model call goes through `core/router.py` (`route()` / `Agent`), and new models go in `config/models.yaml`. The router must never pick a model that lacks the task's capabilities.
+11. The agent never shows a tool call as an answer: tool calls written as text are parsed and run, and anything that still looks like one is retried or reported as an error.
+12. Document answers must be grounded: the agent retries once if a model answered without searching or without citing, and an uncited document answer is shown with the amber "Answer not backed by a cited source" warning, never as fine.

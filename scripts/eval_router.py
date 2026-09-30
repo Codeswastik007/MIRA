@@ -202,7 +202,8 @@ def run_doc_qa(task: dict, forced: str | None) -> dict:
     return {"status": "pass" if ok else "fail", "model": d.model,
             "detail": "" if ok else
             f"missing facts {missing_facts}, missing sources {missing_docs}"
-            + ("" if answer else "; no answer produced")}
+            + ("" if answer else "; no answer produced"),
+            "answer": answer[:500], "citations": ag.last_citations[:10]}
 
 
 def run_code(task: dict, forced: str | None) -> dict:
@@ -243,20 +244,29 @@ def run_extraction(task: dict, forced: str | None) -> dict:
 
 
 def run_vision(task: dict, forced: str | None) -> dict:
-    from core import llm
+    """The production pipeline (core/vision.py): OCR + tiled transcription
+    by the vision model under test + routed text-model field extraction.
+    Also records what the vision model gets on its own (no OCR), so the
+    scorecard shows how much each part contributes."""
+    from core import vision
     d = _decision(task, forced, need_tools=False)
     if not d.model:
         return {"status": "n/a", "model": None, "detail": d.why}
-    img = page_image(task["source_path"], task.get("page", 1))
-    r = llm.describe_image(img, task["prompt"], model=d.model,
-                           free_vram_after=False)
-    if not r.get("ok"):
-        return {"status": "fail", "model": d.model,
-                "detail": (r.get("error") or "")[:200]}
-    ok, missing = fields_match(parse_json(r.get("text", "")),
-                               task["expected"])
+    page = task.get("page", 1)
+    r = vision.extract_fields(task["source_path"], task["prompt"], page=page,
+                              vision_model=d.model, actor="eval")
+    ok, missing = fields_match(r.get("fields"), task["expected"])
+    alone = vision.extract_fields(task["source_path"], task["prompt"],
+                                  page=page, vision_model=d.model,
+                                  use_ocr=False, actor="eval")
+    ok_alone, missing_alone = fields_match(alone.get("fields"),
+                                           task["expected"])
+    n = len(task["expected"])
     return {"status": "pass" if ok else "fail", "model": d.model,
-            "detail": "" if ok else f"missing/wrong fields {missing}"}
+            "vision_only_fields": f"{n - len(missing_alone)}/{n}",
+            "pipeline_fields": f"{n - len(missing)}/{n}",
+            "detail": ("" if ok else f"missing/wrong fields {missing}; ")
+            + f"vision model alone {n - len(missing_alone)}/{n} fields"}
 
 
 RUNNERS = {"doc_qa": run_doc_qa, "code": run_code,

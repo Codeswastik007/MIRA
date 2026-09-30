@@ -154,6 +154,7 @@ import builtins, io, json, os, traceback as _traceback
 LIMIT_MB = {mem_mb}
 CPU_S = {cpu_s}
 ALLOWED = set(json.loads({allowed_json!r}))
+IMPLICIT = set(json.loads({implicit_json!r}))
 PRELOAD = json.loads({preload_json!r})
 WORKSPACE = json.loads({workspace_json!r})
 GUARD_DIR = json.loads({guard_dir_json!r})
@@ -200,6 +201,12 @@ def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     # what those modules can DO is fenced by the audit-hook guard instead.
     caller = (globals or {{}}).get("__name__")
     root = (name or "").split(".")[0]
+    if root in IMPLICIT:
+        # C code (datetime.strptime) imports these on the model's behalf, and
+        # Python reports the caller as the model's own frame. They are inert
+        # stdlib internals; an import STATEMENT for one in the model's code is
+        # still refused by the static check.
+        return _real_import(name, globals, locals, fromlist, level)
     if (caller is None or caller == "__sandbox__") and root not in ALLOWED:
         raise ImportError(
             "Sandbox: importing '%s' is not permitted. Allowed modules: %s"
@@ -427,6 +434,7 @@ def run(code: str, data: Any = None, *, timeout: int | None = None) -> dict:
         code_json=json.dumps(code),
         data_json=payload,
         allowed_json=json.dumps(sorted(config.SANDBOX_ALLOWED_IMPORTS)),
+        implicit_json=json.dumps(sorted(config.SANDBOX_IMPLICIT_IMPORTS)),
         preload_json=json.dumps(imports_in(code)),
         workspace_json=json.dumps(str(workspace.resolve())),
         guard_dir_json=json.dumps(str(GUARD_DIR)),

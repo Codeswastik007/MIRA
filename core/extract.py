@@ -402,6 +402,17 @@ def extract_docx(path: Path) -> dict:
 # ---------------------------------------------------------------------------
 # XLSX
 # ---------------------------------------------------------------------------
+_MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December"]
+
+
+def _readable_cell(v: Any) -> Any:
+    """Year-month cells ('2026-08') also carry the month name, so a question
+    about 'August 2026' can find the row by keyword as well as by meaning."""
+    if isinstance(v, str) and re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", v.strip()):
+        y, m = v.strip().split("-")
+        return f"{v.strip()} ({_MONTHS[int(m) - 1]} {y})"
+    return v
 def extract_xlsx(path: Path, max_rows: int = 400) -> dict:
     import openpyxl
 
@@ -414,7 +425,7 @@ def extract_xlsx(path: Path, max_rows: int = 400) -> dict:
         for r in ws.iter_rows(values_only=True):
             if r is None:
                 continue
-            vals = ["" if v is None else v for v in r]
+            vals = ["" if v is None else _readable_cell(v) for v in r]
             if any(str(v).strip() for v in vals):
                 rows.append(list(vals))
             if len(rows) >= max_rows:

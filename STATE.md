@@ -16,7 +16,8 @@ existing `SIH_TESSERACT_CMD` env var).
 5. ✅ ~~**Streamlit phones `checkip.amazonaws.com` at startup**~~, fixed in pass 2 (launcher + config)
 6. ✅ ~~**PDF output fails**~~, fixed in pass 1
 7. ✅ ~~**R2 (multi-model router) doesn't exist.**~~ Built in pass 3 (registry + hardware profile + router + scorecard).
-8. **No chat model has been run end to end yet.** Everything above is verified without an LLM (search-only mode now covers that case).
+8. ✅ ~~**No chat model has been run end to end yet.**~~ Pass 4 ran everything against the real models on the reference laptop (see "Pass 4").
+9. **Document Q&A on this laptop tops out around 7/15 on the golden set.** The only tool-capable model that fits fully in VRAM is a 3B; the 7B splits and is no better (see the scorecard below).
 
 ---
 
@@ -106,22 +107,82 @@ git rm -r --cached data/chats.db data/generated data/index data/logs
 - At the time of the check only **1.4 GB RAM was free** (5.7 GB VRAM free), so other running apps are using most of the RAM.
 - The router would therefore mark even a GPU-sized 7B model "memory-tight" right now, because a partial CPU spill has no room.
 
-### Still open after pass 3
-- **No real models yet:**
-  - pull the recommended models, then run `scripts/eval_router.py` for the first real scorecard;
-  - the registry's quality/speed/memory numbers are estimates until it's run;
-  - the VRAM figures should be checked against `ollama ps` on this GPU.
+### Pass 4 (uncommitted working tree): real models, and what broke
+
+Installed on the reference laptop: `qwen2.5:7b` (= `qwen2.5:7b-instruct`), `qwen2.5-coder:7b`, `granite3.2-vision:2b`, `llama3.2:3b`, `nomic-embed-text`.
+
+**The reported failure, reproduced and fixed.** "What happened in INC-2026-0042?" went wrong in four ways:
+- It was classified as Calculation: `2026-0042` matched the arithmetic rule as "2026 − 0042".
+- It was routed to `qwen2.5-coder:7b`.
+- That model wrote its tool call as JSON text. The fallback parser's regex stopped at the first `}` inside `"arguments"`, so the JSON was shown as the answer.
+- It took 95.55 s split across GPU+RAM, and showed a green "No sources cited. Fine…" note.
+
+Live in the app now: **Document Q&A → `llama3.2:3b` fully on GPU**, with a cited answer (6 of 6 citations verified, green). The caption reads "⏱ 16.1 s · warm · 4 model calls · 59 tok/s".
+
+| Fix | Detail | Tests (`tests/test_live_fixes.py` unless noted) |
+|---|---|---|
+| 1. Classifier | IDs, tags, dates and years are masked before the calculation rules run. A minus sign only counts with spaces around it. **Calculation requires intent words** (calculate/compute/size/estimate/how much/how many days/average/convert/formula…); otherwise its score is zeroed. "Create a Word report / Excel workbook / chart" is drafting. | INC-2026-0042, P-2104B, MOC-2026-0087, WO-26-15118 and dates never classify as calculation; **all 15 golden questions are doc Q&A/extraction**; real calculation intent still is |
+| 2. Tool calling | **The router trusts Ollama's per-model `capabilities`** (`/api/tags`): `tools`/`vision`/`completion`/`embedding` override the registry for installed models. Mismatches are noted in the decision and flagged on the Models page. Registry updated to match (granite reports `tools`). The text tool-call parser is now a real JSON scanner (`raw_decode`): nested args, ```json fences, `<tool_call>` tags, lists, string args. Anything that still looks like a tool call is never returned as an answer (the model is told to retry; otherwise an error). | Ollama-no-tools means no agent work; alias vs tag; 6 text shapes parsed; raw JSON never becomes an answer |
+| 3. Latency | Measured with `ollama ps` on this GPU: **7B models always split** (Ollama puts ≤4.3 GB on the GPU even with 5.9 GB free per nvidia-smi); 3.1 GB and 2.4 GB models load fully. `ROUTER_RESERVE_VRAM_GB=1.2` on Windows reproduces that. **A model that fits fully in VRAM (or is already loaded fully) beats one that splits** unless no capable model fits. Embeddings run on the CPU (`EMBED_ON_CPU`, `num_gpu: 0`), and `use_model` keeps the embedder, so only one large model is resident. `KEEP_ALIVE` is 30 m. **`launch.py` warms up** the routed doc-Q&A model with the exact chat options (audited `llm.warmup`; `--no-warmup`). **Captions show cold vs warm**: total s, model-load s on a cold start, model calls, tok/s. Registry VRAM figures are the measured ones. | full-VRAM beats split; better model wins when both fit; split only when nothing fits; resident-split loses; warm-up options; embedder kept; embeddings on CPU; timing aggregation |
+| 4. Citations | `citecheck.verify(require_citations=True)` for document Q&A/extraction: no citation gives **amber "Answer not backed by a cited source"** (level `warn`, not cached). The green "fine" note is gone for these. | amber pill colour checked in the real app (AppTest) |
+| Found live: tool arguments | Llama sent `k:"1"`/`"0"` and `doc_filter:"[]"` (a JSON string), which the agent turned into a filter on a document called `[]`, so every search came back empty. `_clean_k` (clamp 3–12) and `_clean_doc_filter` (parse JSON; drop unknown ids and say so) fix it. | parametrised |
+| Found live: retrieval | Tool results were truncated at 6,000 characters as one string, cutting off later passages and the JSON. Each passage is now shortened to fit the budget. **`get_equipment_dossier` ranks the tag's passages by the actual question** (the August reading → vibration log; the night shift → handover log) with at most 2 per document. XLSX `2026-08` cells read "2026-08 (August 2026)". | payload ≤ budget and valid JSON; dossier ranking on the real corpus |
+| Found live: grounding | One retry per question when a model answered a document/drafting question **without searching**, or searched but **cited nothing**. It never fabricates a citation. `last_citations` is reset per question (audit bug 9). One reminder when a requested deliverable (Word/Excel/PPT/PDF/chart, parsed from the question) wasn't produced. | memory answer gets a search retry; uncited answer gets exactly one citation retry; listing questions aren't nudged |
+| Found live: memory fallback | With 0.5 GB RAM free, both 7Bs were "degraded" and the router picked the first in registry order. It now picks the best of the smallest. | (router suite) |
+| Found live: sandbox | `datetime.strptime` failed: C code imports `_strptime` on the model's behalf. `SANDBOX_IMPLICIT_IMPORTS` allows these inert stdlib helpers at run time; import statements are still refused by the static check. | `test_sandbox.py` +2 |
+| Found live: vision | granite3.2-vision:2b alone: asked for JSON it answered as if it hadn't seen the image; whole pages lose small print; digits drift ("9.4 mm/s" → "8 4 ton's", "Plan 52" → "Plan S2"). New **`core/vision.py`**: Tesseract OCR + **tiled** transcription by the routed vision model (3 bands for scans, 2×2 for drawings, repeat_penalty) + **JSON-mode** field extraction by the routed text model. Used by the scorecard and the live check. | pipeline + tiling (mocked) |
+
+**Live end-to-end check** (`scripts/live_check.py`, new; real models, throwaway data dir). The last two runs:
+
+| Check | Run A | Run B | Model |
+|---|---|---|---|
+| Q: August vibration reading vs alert limit | FAIL 4.0 s (said 9.4 handheld, not 9.6 logged) | FAIL 4.0 s | llama3.2:3b, warm |
+| Q: Root cause of the seal failure | FAIL 8.7 s (right cause, omitted 0.19 mm) | FAIL 8.1 s | llama3.2:3b |
+| Q: Seal kit in stock for MOC-2026-0087 (2 hops) | PASS 9.2 s | PASS 9.1 s | llama3.2:3b |
+| Q: Night shift handover 27 Aug (scanned doc) | PASS 5.1 s | PASS 5.1 s | llama3.2:3b |
+| Q: HAZOP Node 7 overdue actions | PASS 7.7 s | PASS 18.4 s | llama3.2:3b |
+| Calculation via approval gate + sandbox (mean 5.7, slope 0.79 checked numerically) | PASS 20.5 s (cold 9.1 s load) | PASS 20.3 s | qwen2.5-coder:7b (split) |
+| DOCX + XLSX via approval gate (both open, provenance present) | PASS 32.5 s | PASS 34.4 s | llama3.2:3b |
+| Vision: P&ID (OCR + granite + extraction) | PASS 25.7 s, 5/5 fields (granite alone 0/5) | PASS 24.9 s | granite3.2-vision:2b |
+| Vision: scanned handover log | PASS 24.4 s, 5/5 fields (granite alone 2/5) | PASS 24.5 s | granite3.2-vision:2b |
+| **Total** | **7/9** | **7/9** | |
+
+For comparison, the first live run scored 1/9 (every document answer uncited; no deliverable; vision null).
+
+**Router scorecard** (`scripts/eval_router.py`, 25 tasks, real models; copied to the local `data/scorecards/latest.json` for the Models page):
+
+| Mode | Overall | Doc Q&A | Code | Extraction | Vision | Median | Before pass-4 fixes |
+|---|---|---|---|---|---|---|---|
+| **routed** | **15/25 (60%)** | 7/15 | 5/6 | 1/2 | 2/2 | 9.1 s | 12/25 |
+| qwen2.5:7b-instruct | 11/23 | 6/15 | 4/6 | 1/2 | n/a | 14.4 s | 9/23 |
+| qwen2.5-coder:7b | 10/23 | 4/15 | 5/6 | 1/2 | n/a | 10.9 s | 9/23 |
+| llama3.2:3b | 6/17 | 5/15 | n/a | 1/2 | n/a | 9.2 s | 6/17 |
+| granite3.2-vision:2b | 3/19 | 0/15 | n/a | 1/2 | 2/2 | 1.3 s | 3/19 |
+| 11 registry models not installed | not run | | | | | | |
+
+Routing beats every single model. On this GPU the 7B is not better at document Q&A than the 3B that runs 3× faster (live: qwen 7B forced 2/5 at 12–31 s vs llama 3B 3/5 at 8–10 s on the same checks). **So "fits fully in VRAM" is the right default here, not just the fast one.**
+
+**Test suite: 421 passed** (was 342), ~2.5 min, no models needed.
+**Retrieval eval:** 13/15 · 15/15 · 28/29 (unchanged).
+
+### Still open after pass 4
+- **Document Q&A quality is model-bound on this laptop.** The two consistent live failures are llama3.2:3b choices (the handheld 9.4 vs the logged 9.6; omitting 0.19 mm), and doc Q&A is 7/15 in the scorecard. What would lift it:
+  - move Brave (or any browser) off the NVIDIA GPU (it held about 1 GB), so a 7B might fit fully;
+  - `OLLAMA_KV_CACHE_TYPE=q8_0` in the Ollama service environment (it halves the KV cache);
+  - a better 3–4B tool-capable model entry.
+- **The graders are strict substring checks.** `must_contain` misses paraphrases ("2026-08-27" vs "27 August"); answers are now stored in the scorecard for review.
+- **Vision:** granite3.2-vision:2b alone isn't usable for fields on these scans; the OCR+vision pipeline is. Also:
+  - `qwen2.5vl:3b` (3.2 GB, fits the GPU, non-commercial licence) is worth a scorecard run;
+  - vision still isn't used when indexing images from the UI (`allow_vision=False`).
+- **RAM pressure on the reference laptop:** 0.5–4 GB free during these runs; close heavy apps before a demo.
 - **Router limits:**
   - one model per question (not per step), and no mid-question re-routing if memory changes;
   - the classifier is keyword rules (its misses are visible in the audit record);
   - the LLM tiebreak is untested against a real small model.
 - **Embedding changes need a reindex:** if the router would now pick a different embedder than the index was built with, queries keep using the index's model. Rebuild to switch.
-- **No LLM run yet:**
-  - agent answers, native tool calling, answer-level golden eval, approval flow with a real model, Global answer quality;
-  - vision on the P&ID with a configured fallback model (OCR alone recovers 2 tags);
-  - `build_index(allow_vision=False)` is hard-coded in the UI path, so vision can't be used from the app.
+- **Not yet exercised with a real model:** Global-mode answers, and the optional LLM classifier tiebreak.
 - **Plant Watch, other rules:** duplicate "91 days overdue" findings (two chunks of one table), an "expired certification" hit on the INC evidence section, and `blocked_work` taking the largest number on a line as the lead time. Only the limit rule was rewritten.
-- **Bugs 9–13 from §7:** stale `last_citations` across questions; the answer cache is shared across users; "Files produced" is shared across users; multiple native tool calls; VRAM thrash between the embed and chat models.
+- **Bugs 10–12 from §7:** the answer cache is shared across users; "Files produced" is shared across users; multiple native tool calls. (Bug 9, stale citations, and bug 13, embed/chat VRAM thrash, were fixed in pass 4.)
 - **Roles:** operator and employee are identical, and any approved user can approve code/file tools.
 - **History:** the old `accounts.db` hashes remain in git history.
 - **Deprecations:** Streamlit warns that `use_container_width` is deprecated (it still works in 1.64).

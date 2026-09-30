@@ -140,7 +140,7 @@ def test_gated_tool_does_not_run_before_approval(monkeypatch, audit_file,
     monkeypatch.setattr(llm, "chat", lambda *a, **k: next(replies))
 
     ag = agent_mod.Agent()
-    events = ag.ask("What is 1 + 1?")
+    events = ag.ask("Calculate 1 + 1")
     assert [e["type"] for e in events] == ["route", "approval_required"]
     assert ag.pending and ag.pending["name"] == "run_python_calculation"
     assert runs == []                               # nothing ran yet

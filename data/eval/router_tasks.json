@@ -44,7 +44,7 @@
       "task": "vision",
       "source": "PID-CDU2-003_Column_Bottoms_Schematic.png",
       "input": "image",
-      "prompt": "This is an engineering drawing. Read its title block and legend and return ONLY a JSON object with these keys: drawing_number, revision, drawing_date, approved_by, relief_valve_tag.",
+      "prompt": "This is an engineering drawing. Read its title block and legend and return ONLY a JSON object with these keys: drawing_number, revision, drawing_date, approved_by, relief_valve_tag (the equipment tag of the pressure safety / relief valve shown).",
       "expected": {"drawing_number": "PID-CDU2-003", "revision": "3", "drawing_date": "2026-04-12", "approved_by": "S. Pai", "relief_valve_tag": "PSV-2141"}
     },
     {

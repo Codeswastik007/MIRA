@@ -104,7 +104,10 @@ def health() -> dict:
              "family": (m.get("details") or {}).get("family"),
              "params": (m.get("details") or {}).get("parameter_size"),
              "quant": (m.get("details") or {}).get("quantization_level"),
-             "digest": m.get("digest")}
+             "digest": m.get("digest"),
+             # What Ollama says this model supports, e.g. ["completion",
+             # "tools"]; the router trusts this over the registry.
+             "capabilities": m.get("capabilities")}
             for m in tags.get("models", [])
         ]
     except LLMError as exc:
@@ -255,8 +258,21 @@ def unload_all() -> list[str]:
     return freed
 
 
+def _is_embedder(name: str) -> bool:
+    try:
+        from core import registry
+        spec = registry.load().match_installed(name or "")
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(spec and spec.capabilities == frozenset({"embed"}))
+
+
 def use_model(model: str) -> None:
-    """Make `model` the only thing resident, if sequential loading is on."""
+    """Make `model` the only LARGE model resident, if sequential loading is
+    on. Two 7B models cannot share a 6 GB GPU, so any other chat / code /
+    vision model is unloaded first. The embedding model is left alone: it
+    runs on the CPU (config.EMBED_ON_CPU), takes no VRAM, and reloading it
+    for every search was pure churn."""
     if not config.SEQUENTIAL_MODEL_LOADING:
         return
     try:
@@ -264,9 +280,29 @@ def use_model(model: str) -> None:
     except Exception:  # noqa: BLE001
         return
     for other in resident:
-        if other and other != model:
+        if other and other != model and not (
+                config.EMBED_ON_CPU and _is_embedder(other)):
             unload(other)
     _LOADED.add(model)
+
+
+def warmup(model: str) -> dict:
+    """Load `model` now, with exactly the options chat() uses (a different
+    num_ctx would make Ollama reload it), and keep it resident for
+    config.KEEP_ALIVE. Returns {ok, load_s, error}."""
+    use_model(model)
+    t0 = time.time()
+    try:
+        data = _post("/api/generate", {"model": model, "prompt": "",
+                                       "keep_alive": config.KEEP_ALIVE,
+                                       "options": _options()},
+                     timeout=config.OLLAMA_TIMEOUT)
+    except LLMError as exc:
+        return {"ok": False, "model": model, "load_s": 0.0,
+                "error": str(exc)}
+    return {"ok": True, "model": model, "error": None,
+            "load_s": round((data.get("load_duration") or 0) / 1e9, 2),
+            "wall_s": round(time.time() - t0, 2)}
 
 
 # ---------------------------------------------------------------------------
@@ -284,8 +320,12 @@ def _options(**over) -> dict:
 
 def chat(messages: list[dict], *, model: str | None = None,
          tools: list[dict] | None = None, temperature: float | None = None,
-         num_predict: int | None = None, manage_vram: bool = True) -> dict:
-    """One non-streaming chat turn.
+         num_predict: int | None = None, manage_vram: bool = True,
+         json_mode: bool = False, extra_options: dict | None = None) -> dict:
+    """One non-streaming chat turn. Messages may carry "images" (base64).
+
+    json_mode: ask Ollama to constrain the reply to valid JSON.
+    extra_options: e.g. {"repeat_penalty": 1.2}.
 
     Returns {"content": str, "tool_calls": [...], "model": str,
              "elapsed_s": float, "eval_tokens": int, "tokens_per_s": float}
@@ -298,10 +338,14 @@ def chat(messages: list[dict], *, model: str | None = None,
         "messages": messages,
         "stream": False,
         "keep_alive": config.KEEP_ALIVE,
-        "options": _options(temperature=temperature, num_predict=num_predict),
+        "options": {**_options(temperature=temperature,
+                               num_predict=num_predict),
+                    **(extra_options or {})},
     }
     if tools:
         body["tools"] = tools
+    if json_mode:
+        body["format"] = "json"
     t0 = time.time()
     data = _post("/api/chat", body)
     elapsed = time.time() - t0
@@ -318,6 +362,10 @@ def chat(messages: list[dict], *, model: str | None = None,
         "prompt_tokens": data.get("prompt_eval_count", 0) or 0,
         "tokens_per_s": round(eval_count / (eval_dur / 1e9), 1)
         if eval_dur else 0.0,
+        "eval_s": round(eval_dur / 1e9, 2),
+        # Time Ollama spent loading the model for this call: > ~1 s means a
+        # cold start (the model was not resident).
+        "load_s": round((data.get("load_duration") or 0) / 1e9, 2),
         "done_reason": data.get("done_reason"),
     }
 
@@ -351,30 +399,71 @@ def chat_stream(messages: list[dict], *, model: str | None = None,
 # ---------------------------------------------------------------------------
 # Tool calling, with a fallback for models that ignore the tools API
 # ---------------------------------------------------------------------------
-_JSON_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
-_BARE_OBJ = re.compile(r"(\{[^{}]*\"(?:tool|name|tool_name)\"\s*:.*?\})", re.S)
+def _json_objects(text: str) -> list:
+    """Every JSON value that starts at a '{' or '[' in the text, parsed with
+    json.JSONDecoder.raw_decode so nested braces are handled (the old regex
+    stopped at the first '}' - inside "arguments" - and the call was lost)."""
+    dec = json.JSONDecoder()
+    out, i = [], 0
+    while True:
+        starts = [k for k in (text.find("{", i), text.find("[", i)) if k != -1]
+        if not starts:
+            return out
+        k = min(starts)
+        try:
+            obj, end = dec.raw_decode(text, k)
+        except json.JSONDecodeError:
+            i = k + 1
+            continue
+        out.append(obj)
+        i = end
+
+
+def _as_tool_call(obj) -> dict | None:
+    """Normalise the shapes models emit: {"name", "arguments"},
+    {"tool"/"tool_name", "args"/"parameters"}, {"function": {...}},
+    OpenAI-style arguments given as a JSON string."""
+    if not isinstance(obj, dict):
+        return None
+    if isinstance(obj.get("function"), dict):
+        obj = obj["function"]
+    name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
+    args = obj.get("arguments", obj.get("args", obj.get("parameters", {})))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(name, str) or not name or not isinstance(args, dict):
+        return None
+    return {"function": {"name": name, "arguments": args}}
 
 
 def _parse_text_tool_call(text: str) -> list[dict]:
-    """Recover a tool call from prose. Accepts several shapes models emit."""
+    """Recover tool calls a model wrote into its reply text instead of using
+    the native tools API: bare JSON, ```json fences, <tool_call> tags
+    (Qwen's template), or a list of calls."""
     if not text:
         return []
-    candidates: list[str] = [m.group(1) for m in _JSON_BLOCK.finditer(text)]
-    candidates += [m.group(1) for m in _BARE_OBJ.finditer(text)]
     out = []
-    for c in candidates:
-        try:
-            obj = json.loads(c)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        name = obj.get("tool") or obj.get("name") or obj.get("tool_name")
-        args = (obj.get("arguments") or obj.get("args")
-                or obj.get("parameters") or {})
-        if name and isinstance(args, dict):
-            out.append({"function": {"name": str(name), "arguments": args}})
+    for obj in _json_objects(text):
+        for item in (obj if isinstance(obj, list) else [obj]):
+            call = _as_tool_call(item)
+            if call:
+                out.append(call)
     return out
+
+
+def looks_like_tool_call(text: str) -> bool:
+    """True if a reply is (or is mostly) a tool call written as text. Such a
+    reply must never be shown to the user as an answer."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if "<tool_call>" in t or '"arguments"' in t and '"name"' in t:
+        return True
+    calls = _parse_text_tool_call(t)
+    return bool(calls) and len(t) < 600
 
 
 def normalise_tool_calls(reply: dict) -> list[dict]:
@@ -467,8 +556,11 @@ def embed(texts: list[str], *, model: str | None = None,
     out: list[list[float]] = []
     for i in range(0, len(texts), batch):
         chunk = [t if t.strip() else " " for t in texts[i:i + batch]]
-        data = _post("/api/embed", {"model": model, "input": chunk},
-                     timeout=config.OLLAMA_TIMEOUT)
+        body: dict[str, Any] = {"model": model, "input": chunk,
+                                "keep_alive": config.KEEP_ALIVE}
+        if config.EMBED_ON_CPU:
+            body["options"] = {"num_gpu": 0}      # keep VRAM for the LLM
+        data = _post("/api/embed", body, timeout=config.OLLAMA_TIMEOUT)
         vecs = data.get("embeddings")
         if vecs is None and "embedding" in data:
             vecs = [data["embedding"]]

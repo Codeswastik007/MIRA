@@ -60,6 +60,30 @@ def prepare() -> dict:
     }
 
 
+def warmup() -> dict:
+    """Preload the model the router would use for document Q&A, so the first
+    question is not a 10-35 s cold start. It stays resident for
+    config.KEEP_ALIVE. The decision and the load are both audited."""
+    from core import audit, llm, router
+    d = router.route("doc_qa", need_tools=True, actor="launcher")
+    if not d.model:
+        result = {"ok": False, "model": None, "error": d.why}
+    else:
+        result = llm.warmup(d.model)
+    audit.log("llm.warmup", result, actor="launcher")
+    print(f"Warm-up: {result.get('model') or 'no chat model'} - "
+          + (f"loaded in {result['load_s']} s" if result["ok"]
+             else result["error"]), flush=True)
+    return result
+
+
+def start_warmup():
+    import threading
+    t = threading.Thread(target=warmup, name="mira-warmup", daemon=True)
+    t.start()
+    return t
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     ap.add_argument("--port", type=int, default=8501)
@@ -67,6 +91,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="run the preflight checks and exit")
     ap.add_argument("--json", action="store_true",
                     help="with --check: print the result as JSON")
+    ap.add_argument("--no-warmup", action="store_true",
+                    help="do not preload the chat model at start-up")
     args = ap.parse_args(argv)
 
     state = prepare()
@@ -80,6 +106,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.check:
         return 0
+    if not args.no_warmup:
+        start_warmup()
 
     # Step 3: only now does Streamlit get imported.
     from streamlit.web import cli as stcli

@@ -8,13 +8,19 @@
 #   tag           Ollama tag, exactly as `ollama pull` takes it.
 #   aliases       Other local names for the same weights (optional).
 #   capabilities  Any of: chat, reasoning, code, vision, embed, tools
-#                 ("tools" = reliable native tool calling in Ollama; the agent
-#                 needs it for document Q&A and calculations).
+#                 ("tools" = native tool calling; the agent needs it for
+#                 document Q&A and calculations). For INSTALLED models the
+#                 router overrides this with what Ollama itself reports
+#                 (/api/tags "capabilities"), so keep these in step with
+#                 `ollama show <tag>` - the Models page flags any mismatch.
 #   params_b      Parameters, billions.
 #   download_gb   Approximate `ollama pull` size (default quantisation).
 #   ram_gb        Approximate memory needed to run on CPU (weights + KV cache
 #                 at the configured context).
-#   vram_gb       Approximate VRAM needed to run fully on the GPU.
+#   vram_gb       Approximate VRAM needed to run fully on the GPU (weights +
+#                 KV cache + compute graph at config.NUM_CTX). Entries marked
+#                 "measured" come from `ollama ps` on an RTX 3050 6 GB laptop
+#                 with Ollama 0.34.4, 2026-09-29; the rest are estimates.
 #   context       Maximum context length (tokens).
 #   license       As published by the model's authors. Check before shipping.
 #   quality       Relative 1-10 per capability. Tune these; they are opinions.
@@ -32,8 +38,8 @@ models:
     capabilities: [chat, reasoning, code, tools]
     params_b: 7.6
     download_gb: 4.7
-    ram_gb: 6.5
-    vram_gb: 5.6
+    ram_gb: 5.9
+    vram_gb: 5.4          # measured: 5.38 GB at num_ctx 8192
     context: 32768
     license: Apache-2.0
     quality: {chat: 8, reasoning: 7, code: 6, tools: 8}
@@ -68,8 +74,8 @@ models:
     capabilities: [chat, reasoning, tools]
     params_b: 3.2
     download_gb: 2.0
-    ram_gb: 3.2
-    vram_gb: 2.8
+    ram_gb: 3.4
+    vram_gb: 3.1          # measured: 3.11 GB at num_ctx 8192
     context: 131072
     license: Llama 3.2 Community License
     quality: {chat: 6, reasoning: 5, tools: 6}
@@ -93,8 +99,8 @@ models:
     capabilities: [chat, code, tools]
     params_b: 7.6
     download_gb: 4.7
-    ram_gb: 6.5
-    vram_gb: 5.6
+    ram_gb: 5.9
+    vram_gb: 5.4          # measured: 5.38 GB at num_ctx 8192
     context: 32768
     license: Apache-2.0
     quality: {chat: 6, reasoning: 6, code: 9, tools: 7}
@@ -150,14 +156,14 @@ models:
 
   - tag: granite3.2-vision:2b
     aliases: [granite3.2-vision:latest]
-    capabilities: [chat, vision]
+    capabilities: [chat, vision, tools]   # Ollama reports tools
     params_b: 2.5
     download_gb: 2.4
-    ram_gb: 3.5
-    vram_gb: 3.0
+    ram_gb: 2.7
+    vram_gb: 2.4          # measured: 2.39 GB at num_ctx 8192
     context: 16384
     license: Apache-2.0
-    quality: {chat: 3, vision: 7, reasoning: 3}
+    quality: {chat: 3, vision: 7, reasoning: 3, tools: 2}
     speed: 7
 
   - tag: minicpm-v
@@ -202,8 +208,8 @@ models:
     capabilities: [embed]
     params_b: 0.137
     download_gb: 0.27
-    ram_gb: 0.6
-    vram_gb: 0.5
+    ram_gb: 0.4
+    vram_gb: 0.35         # measured: 0.32 GB
     context: 8192
     license: Apache-2.0
     quality: {embed: 7}

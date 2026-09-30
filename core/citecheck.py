@@ -73,15 +73,27 @@ def _matches(claimed: str, returned: str) -> bool:
     return True
 
 
-def verify(answer: str, returned_citations: Iterable[str]) -> dict:
+UNCITED = "Answer not backed by a cited source"
+
+
+def verify(answer: str, returned_citations: Iterable[str], *,
+           require_citations: bool = False) -> dict:
     """Compare an answer's citations with the ones tools returned.
+
+    require_citations: the question asked for facts from the documents
+    (document Q&A / extraction). Then an answer with NO citations is not
+    "fine" - it is flagged (level "warn", amber) and ok is False, so it is
+    never cached.
 
     Returns:
       claimed   - every citation found in the answer
       verified  - those matched to a retrieved passage
       unverified- those that match nothing retrieved (possible fabrication)
       unused    - retrieved passages the answer never cited (not a fault)
-      ok        - True when nothing is unverified
+      ok        - True when nothing is unverified (and, if citations are
+                  required, at least one was given)
+      level     - "ok" (green) | "warn" (amber: uncited factual answer) |
+                  "fail" (red: a citation matches nothing retrieved)
       summary   - one line for the interface
     """
     returned = [c for c in (returned_citations or []) if c]
@@ -99,17 +111,23 @@ def verify(answer: str, returned_citations: Iterable[str]) -> dict:
     unused = [r for r in returned if r not in matched_to]
     n, v = len(claimed), len(verified)
 
-    if n == 0:
-        summary = ("No sources cited. Fine for a conversational reply; a "
-                   "factual claim should carry one.")
+    level = "ok"
+    if n == 0 and require_citations:
+        summary = (f"{UNCITED}. Check it against the documents before "
+                   f"relying on it.")
+        level = "warn"
+    elif n == 0:
+        summary = "No sources cited (conversational reply)."
     elif not unverified:
         summary = f"{v} of {n} citations matched a retrieved passage."
     else:
         summary = (f"{len(unverified)} of {n} citations do not match anything "
                    f"retrieved this turn.")
+        level = "fail"
 
     return {
-        "ok": not unverified,
+        "ok": level == "ok",
+        "level": level,
         "claimed": claimed,
         "verified": verified,
         "unverified": unverified,
