@@ -29,3 +29,5 @@ venv/
 
 # Test / tooling caches
 .pytest_cache/
+
+CLAUDE.md
